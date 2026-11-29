@@ -83,10 +83,11 @@ import { s3ForcePathStyle } from "../../../../packages/storage-engine/src/index.
 import { SandboxError } from "../shared/error.mjs";
 import { log } from "../shared/log.mjs";
 import { isTenantBucketName } from "../workspace/tenant-store.mjs";
-import { needsWorkspaceFixup, tenantRootFencePlan, tenantRootFenced, workspaceFixupPlan } from "./workspace-dir.mjs";
+import { needsWorkspaceFixup, tenantParentFencePlan, tenantParentFenced, tenantRootFencePlan, tenantRootFenced, workspaceFixupPlan } from "./workspace-dir.mjs";
 import { resolveWorkspaceGid, workspaceGidMapFlag } from "./workspace-group.mjs";
+import { createTreeHealth } from "./tree-health.mjs";
 
-/** The two workspace-mount mechanisms. `in-guest` is today's behaviour. */
+/** The workspace-mount mechanisms. `host-premounted` is the default (see resolveWorkspaceMountMode). */
 export const WORKSPACE_MOUNT_IN_GUEST = "in-guest";
 export const WORKSPACE_MOUNT_HOST = "host";
 /**
@@ -127,17 +128,23 @@ export const WORKSPACE_MOUNT_HOST = "host";
 export const WORKSPACE_MOUNT_HOST_PREMOUNTED = "host-premounted";
 
 /**
- * Which mechanism this deployment uses. DEFAULT IS UNCHANGED BEHAVIOUR.
+ * Which mechanism this deployment uses. THE DEFAULT IS `host-premounted` (ISS-0432 B2-7, 26.11.3.2).
  *
- * An unrecognised value falls back to `in-guest` rather than throwing or
- * guessing `host`: the fail-safe direction for a live data path is the
- * mechanism that is known to work, and a typo in a deploy env must not flip it.
+ * That is what every deployment we run really uses (ava.ko, agent.unieai.com): a root-owned unit mounts the tree
+ * once and this process only binds subpaths. `in-guest` — the guest mounts /workspace itself and so must hold a
+ * route to the filer — is now the explicit exception: set SANDBOX_WORKSPACE_MOUNT=in-guest. A deployment that has
+ * NOT done the root-side setup (the customer bundle, until cloud-sandbox/enable-host-mount.sh --apply) pins
+ * `in-guest` in its compose; with the default and no mounted tree, allocation is refused (503
+ * workspace_tree_not_mounted) rather than handing out an empty workspace.
+ *
+ * An unset or blank value means the default. An unrecognised value (a typo) falls back to `in-guest` rather than
+ * throwing or guessing a host mode: a typo in a deploy env must not silently select a mount mechanism.
  */
 export function resolveWorkspaceMountMode(env = process.env) {
   const raw = String(env?.SANDBOX_WORKSPACE_MOUNT ?? "").trim().toLowerCase();
-  if (raw === WORKSPACE_MOUNT_HOST_PREMOUNTED) return WORKSPACE_MOUNT_HOST_PREMOUNTED;
+  if (raw === "" || raw === WORKSPACE_MOUNT_HOST_PREMOUNTED) return WORKSPACE_MOUNT_HOST_PREMOUNTED;
   if (raw === WORKSPACE_MOUNT_HOST) return WORKSPACE_MOUNT_HOST;
-  if (raw && raw !== WORKSPACE_MOUNT_IN_GUEST) {
+  if (raw !== WORKSPACE_MOUNT_IN_GUEST) {
     log("warn", "host_mount.unknown_mode", {
       value: raw,
       note: `SANDBOX_WORKSPACE_MOUNT="${raw}" is not a mount mode; using "${WORKSPACE_MOUNT_IN_GUEST}"`,
@@ -1009,6 +1016,16 @@ export function createHostMountManager({
  * without the other is exactly the corpse state that hands out ENOTCONN on
  * every subsequent read.
  */
+/**
+ * Errors weed-mount returns for an entry it cannot look up on the filer at
+ * this moment (filer restarting, gRPC reconnecting). Worth a second look; an
+ * EACCES or ENOENT is not — those are answers, not outages.
+ */
+const TRANSIENT_STAT_CODES = new Set(["EIO", "ETIMEDOUT", "EAGAIN", "ENOTCONN"]);
+
+/** Refusals that mean the whole tree is unusable (not one tenant's bucket). */
+const TREE_DEAD_CODES = new Set(["workspace_tree_not_mounted", "workspace_tree_mount_dead"]);
+
 /** The bucket a tenant is mapped to does not exist (never migrated, or deleted). */
 function missingTree(treePath) {
   return new SandboxError(
@@ -1020,20 +1037,84 @@ function missingTree(treePath) {
   );
 }
 
+/** 掛載探測（opendir／stat）的上限，毫秒（批次 7.1 C3）。`SANDBOX_HOST_MOUNT_PROBE_TIMEOUT_MS` 可調。 */
+export const HOST_MOUNT_PROBE_TIMEOUT_MS_DEFAULT = 5_000;
+
+export class ProbeTimeoutError extends Error {
+  constructor(ms) {
+    super(`probe did not return within ${ms}ms`);
+    this.code = "PROBE_TIMEOUT";
+  }
+}
+
+/**
+ * Bound a FUSE probe (`opendir` / `stat`) in time, and single-flight it per path (batch 7.1 C3).
+ *
+ * WHY. A FUSE server that is alive but stuck on its filer never answers `opendir` or `stat`; with no
+ * bound, every allocation waited for the engine's 240 s call deadline and the user read "the command
+ * did not respond". Now the caller gets `ProbeTimeoutError` after `timeoutMs`.
+ *
+ * `Promise.race` does not free the stuck syscall: it keeps a libuv thread-pool thread (4 by default).
+ * So calls for the same path while one probe is in flight SHARE it instead of piling up more stuck
+ * threads. A shared probe older than `staleMs` is no longer shared: if the mount recovered (unit
+ * restarted, a new FUSE connection) a fresh probe must be allowed to say so, even when the old
+ * syscall never returns.
+ *
+ * @template T
+ * @param {(p: string) => Promise<T>} probe
+ * @param {{ timeoutMs: number, staleMs?: number, now?: () => number }} opts
+ * @returns {(p: string) => Promise<T>}
+ */
+export function boundedProbe(probe, { timeoutMs, staleMs = timeoutMs * 6, now = Date.now }) {
+  /** @type {Map<string, { promise: Promise<T>, startedAt: number }>} */
+  const inFlight = new Map();
+  return (p) => {
+    let entry = inFlight.get(p);
+    if (!entry || now() - entry.startedAt > staleMs) {
+      const promise = Promise.resolve().then(() => probe(p));
+      entry = { promise, startedAt: now() };
+      const mine = entry;
+      inFlight.set(p, mine);
+      promise.then(() => {}, () => {}).finally(() => { if (inFlight.get(p) === mine) inFlight.delete(p); });
+    }
+    let timer;
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new ProbeTimeoutError(timeoutMs)), timeoutMs); });
+    return Promise.race([entry.promise, limit]).finally(() => clearTimeout(timer));
+  };
+}
+
 export function createPreMountedHostMountManager({
   config = resolveHostMountConfig(),
   probeMounts = defaultProbeMounts,
-  isMountLive = defaultIsMountLive,
+  isMountLive: rawIsMountLive = defaultIsMountLive,
   // 2026-09-26 (F-GRP): the seams below exist because this process may no
   // longer look inside a tenant's root — see assertTreeLive and fenceTenantRoot.
   statPath = (p) => fsp.stat(p),
+  // Batch 7.1 C3: the liveness opendir and the tree stat are bounded (see boundedProbe).
+  probeTimeoutMs = intEnv(process.env.SANDBOX_HOST_MOUNT_PROBE_TIMEOUT_MS, HOST_MOUNT_PROBE_TIMEOUT_MS_DEFAULT) || HOST_MOUNT_PROBE_TIMEOUT_MS_DEFAULT,
   canTraverse = defaultCanTraverse,
   runDocker = defaultRunDocker,
   image = process.env.SANDBOX_DOCKER_IMAGE,
   now = Date.now,
+  // Waits between retries of a tree `stat` that failed with a transient code
+  // (TRANSIENT_STAT_CODES). Total ≈ 1 s — inside an allocation, not a turn.
+  statRetryDelaysMs = [250, 750],
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  // The bucket /healthz probes when nobody is allocating (cube/tree-health.mjs).
+  // The platform bucket is the one every user's workspace lives in.
+  probeBucket = process.env.S3_BUCKET,
+  treeHealthOptions = {},
 } = {}) {
   /** mountPath → when its workspace fixup last succeeded. See WORKSPACE_PREPARED_TTL_MS. */
   const preparedAt = new Map();
+  const isMountLive = boundedProbe(rawIsMountLive, { timeoutMs: probeTimeoutMs, now });
+  const boundedStat = boundedProbe((p) => statPath(p), { timeoutMs: probeTimeoutMs, now });
+  const hungMountError = (where) => new SandboxError(
+    "workspace_tree_mount_dead",
+    `${where} did not answer within ${probeTimeoutMs}ms: the FUSE server is still there but stuck (usually on the filer ` +
+      `behind it). Restart the workspace mount unit (rabi-workspace-mount / ava-workspace-mount).`,
+    503,
+  );
 
   /**
    * The tree is mounted, the mount answers, and the tree exists.
@@ -1049,6 +1130,25 @@ export function createPreMountedHostMountManager({
    * same FUSE server, and `/mnt/ava` itself is 0755 — and existence of the tree
    * with a `stat`, which needs only search permission on the parent.
    */
+  /**
+   * `stat` the tree, absorbing a short filer blip: weed answers EIO for an
+   * entry it cannot look up on the filer RIGHT NOW. A blip of a second must
+   * not refuse a sandbox; a filer that stays unreachable still does, after
+   * `statRetryDelaysMs` has been spent, with a message that says which.
+   */
+  async function statTree(treePath) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await boundedStat(treePath);
+      } catch (err) {
+        if (err instanceof ProbeTimeoutError) throw err;
+        if (!TRANSIENT_STAT_CODES.has(err?.code) || attempt >= statRetryDelaysMs.length) throw err;
+        log("warn", "host_mount.tree_stat_retry", { treePath, code: err.code, attempt: attempt + 1 });
+        await sleep(statRetryDelaysMs[attempt]);
+      }
+    }
+  }
+
   async function assertTreeLive(treePath) {
     const mounts = await probeMounts(config.mountRoot);
     const serving = servingMount({ mounts, root: config.mountRoot, treePath });
@@ -1061,7 +1161,14 @@ export function createPreMountedHostMountManager({
         503,
       );
     }
-    if (!(await isMountLive(serving))) {
+    let live;
+    try {
+      live = await isMountLive(serving);
+    } catch (err) {
+      if (err instanceof ProbeTimeoutError) throw hungMountError(serving);
+      throw err;
+    }
+    if (!live) {
       throw new SandboxError(
         "workspace_tree_mount_dead",
         `${serving} is listed as mounted but does not answer — a FUSE mount whose server died stays in the mount ` +
@@ -1073,12 +1180,19 @@ export function createPreMountedHostMountManager({
     if (serving === path.resolve(treePath)) return;
     let st;
     try {
-      st = await statPath(treePath);
+      st = await statTree(treePath);
     } catch (err) {
+      if (err instanceof ProbeTimeoutError) throw hungMountError(treePath);
       if (err?.code === "ENOENT") throw missingTree(treePath);
       throw new SandboxError(
         "workspace_tree_mount_dead",
-        `${treePath} could not be examined (${err?.code ?? err?.message}) although ${serving} answers.`,
+        `${treePath} could not be examined (${err?.code ?? err?.message}) although ${serving} answers` +
+          (TRANSIENT_STAT_CODES.has(err?.code)
+            ? ` — after ${statRetryDelaysMs.length + 1} tries. The FUSE server is up and answers from its cache, but ` +
+              `cannot reach the filer behind it; the usual cause is the filer container being recreated with a new ` +
+              `address after the mount started (2026-11-12: 3.7 h of refused sandboxes). Restart the mount unit; ` +
+              `deploy/systemd/ava-workspace-mount.sh restarts itself when the filer moves.`
+            : "."),
         503,
       );
     }
@@ -1161,8 +1275,68 @@ export function createPreMountedHostMountManager({
     }
   }
 
+  /**
+   * The tenant PARENTS (`users/`, `groups/`, `orgs/`) are `0770 root:<workspace
+   * gid>` in production and were made so by hand. `projects/` (2026-10-29) is new,
+   * and the first project allocation would otherwise create it the way docker
+   * creates a missing bind source — `root:root 0755` — which lets any host
+   * account list every project and walk to its workspace. The isolation check
+   * (host-filer-exposure.mjs) reads an open parent as an open tree and refuses
+   * EVERY cloud allocation, so an unfenced `projects/` is not one tenant's
+   * exposure but a platform outage. Hence: fenced before the first workspace
+   * under it exists, and a fence that did not take refuses this allocation.
+   *
+   * `fenced` is remembered per path once it is true; a missing parent is not
+   * an error here — the one-shot's bind creates it and fences it in one go.
+   */
+  const fencedParents = new Set();
+
+  async function fenceTenantParent(parentPath) {
+    if (fencedParents.has(parentPath)) return;
+    // 上層資料夾的規則（tenantParentFenced），不是租戶根的規則 —— 這個行程本來就要走得進去。
+    const look = async () => {
+      const st = await statPath(parentPath);
+      return tenantParentFenced({ uid: st.uid, gid: st.gid, mode: st.mode, workspaceGid: config.workspaceGid });
+    };
+    let before = false;
+    try {
+      before = await look();
+    } catch (err) {
+      if (err?.code !== "ENOENT") before = null;
+    }
+    if (before === true) { fencedParents.add(parentPath); return; }
+    if (!image) {
+      throw new SandboxError("workspace_parent_unfenced", `${parentPath} is not fenced and SANDBOX_DOCKER_IMAGE is unset, so it cannot be.`, 503);
+    }
+    try {
+      await runDocker(tenantParentFencePlan({ hostPath: parentPath, image, workspaceGid: config.workspaceGid }).args);
+    } catch (err) {
+      log("error", "host_mount.tenant_parent_fence_failed", { parentPath, error: String(err?.message ?? err).slice(0, 300) });
+      throw new SandboxError("workspace_parent_unfenced", `could not fence ${parentPath}; refusing to create a workspace under an open parent.`, 503);
+    }
+    let after = null;
+    try { after = await look(); } catch { /* reported below */ }
+    if (after === false) {
+      log("error", "host_mount.tenant_parent_open", { parentPath });
+      throw new SandboxError("workspace_parent_unfenced", `${parentPath} is still reachable after the fence; refusing to create a workspace under it.`, 503);
+    }
+    // `null` = this process could not tell (the fence ran and returned 0): same
+    // trade as fenceTenantRoot — trust the one-shot, the live check reports.
+    fencedParents.add(parentPath);
+    log("info", "host_mount.tenant_parent_fenced", { parentPath, verified: after === true });
+  }
+
+  const probeRoot = config.mountRoot.endsWith("/") ? config.mountRoot.slice(0, -1) : config.mountRoot;
+  const probeTreePath = probeBucket && SEGMENT_OK.test(String(probeBucket)) && probeBucket !== "." && probeBucket !== ".."
+    ? `${probeRoot}/${probeBucket}`
+    : null;
+  const treeHealth = createTreeHealth({ probe: (p) => assertTreeLive(p), treePath: probeTreePath, now, ...treeHealthOptions });
+
   return {
     mode: WORKSPACE_MOUNT_HOST_PREMOUNTED,
+
+    /** What /healthz says about the tree — see cube/tree-health.mjs. */
+    health: () => treeHealth.snapshot(),
 
     /**
      * Validate the tenant's subpath, check the tree, and hand back the bind
@@ -1177,12 +1351,22 @@ export function createPreMountedHostMountManager({
       const mountPath = hostMountPathFor(config.mountRoot, bucket, subpath);
       const root = config.mountRoot.endsWith("/") ? config.mountRoot.slice(0, -1) : config.mountRoot;
       const treePath = `${root}/${mountPath.slice(root.length + 1).split("/")[0]}`;
-      await assertTreeLive(treePath);
+      try {
+        await assertTreeLive(treePath);
+        treeHealth.record({ ok: true });
+      } catch (err) {
+        // `missing` is one tenant's bucket, not the tree; everything else is the tree.
+        if (TREE_DEAD_CODES.has(err?.code)) treeHealth.record({ ok: false, code: err.code, message: err.message });
+        throw err;
+      }
       // BEFORE the workspace fixup: that hands `workspace` to uid 1000, which on
       // this host is also the login account — under an open root, a directory
       // that account both owns and can reach.
       if (isTenantBucketName(bucket) && !String(subpath).includes("/")) {
         await fenceTenantRoot(treePath);
+      }
+      if (String(subpath).startsWith("projects/")) {
+        await fenceTenantParent(`${treePath}/projects`);
       }
       // A tenant directory that does not exist yet, or that exists in the state
       // docker leaves behind (`root:root 0755`), is not writable by the image's
@@ -1196,6 +1380,36 @@ export function createPreMountedHostMountManager({
       // root-only by design), and the sandbox image runs as uid 1000 too, so it
       // cannot fix its own workspace either.
       await ensureWorkspaceUsable(mountPath, { stat: statPath, runDocker, image, prepared: preparedAt, now });
+      return {
+        mountPath,
+        // A no-op with a name, rather than an absent method: the caller
+        // releases unconditionally, and an undefined `release` would throw in
+        // a teardown path that runs after something else has already failed.
+        async release() {},
+      };
+    },
+
+    /**
+     * Where a tenant subpath is on the host, for a READ that needs no sandbox
+     * (snapshot/host-history.mjs — 版本歷史／檢閱 while no sandbox runs).
+     *
+     * Same path guard and the same tree-liveness check as `acquire`, and none
+     * of its side effects: no fence, no workspace fixup container. Looking at a
+     * tenant's history must never be what creates or re-owns their directories.
+     * A dead tree throws the same 503 codes `acquire` does, so the caller can
+     * say "the storage is down" instead of "there is no history".
+     */
+    async locate({ bucket, subpath }) {
+      const mountPath = hostMountPathFor(config.mountRoot, bucket, subpath);
+      const root = config.mountRoot.endsWith("/") ? config.mountRoot.slice(0, -1) : config.mountRoot;
+      const treePath = `${root}/${mountPath.slice(root.length + 1).split("/")[0]}`;
+      try {
+        await assertTreeLive(treePath);
+        treeHealth.record({ ok: true });
+      } catch (err) {
+        if (TREE_DEAD_CODES.has(err?.code)) treeHealth.record({ ok: false, code: err.code, message: err.message });
+        throw err;
+      }
       return {
         mountPath,
         // A no-op with a name, rather than an absent method: the caller

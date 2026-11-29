@@ -1,5 +1,6 @@
 import http from "node:http";
-import { effectiveTotalMax, getPoolPolicy, setPoolPolicy } from "./pool/policy.mjs";
+import { effectiveTotalMax, effectiveUserMaxActive, envResourceDefaults, getPoolPolicy, setPoolPolicy } from "./pool/policy.mjs";
+import { setOrgCaps } from "./pool/org-caps.mjs";
 import { measureHost } from "./pool/host-admission.mjs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -13,28 +14,41 @@ loadEnv();
 
 import { config, liveWorkspaceMode } from "./config.mjs";
 import { log } from "./shared/log.mjs";
-import { verifyInternalToken, resolveCallerUserId, resolveCallerIsPlatformAdmin } from "./shared/auth.mjs";
+import { verifyInternalToken, resolveCallerUserId, resolveCallerIsPlatformAdmin, verifySkillUninstallGrant } from "./shared/auth.mjs";
 import { assertLegacyIdentity, callerOwnsEntry, isNamespacedRoute, namespaceBody, namespaceRequest, stripResponse } from "./shared/callers.mjs";
 import { SandboxError, toErrorPayload } from "./shared/error.mjs";
 import { getOrCreateRequestId } from "./shared/trace.mjs";
 
 import {
   allocateSandbox,
+  orgSandboxUsage,
+  handleBootOrphans,
   filerExposureReport,
   getActive,
+  touchActivity,
   findSessionSandbox,
   findUserSandbox,
   releaseSandbox,
   startReaper,
   stopReaper,
   listActive,
-  onPoolEvent
+  onPoolEvent,
+  lookupSessionPhase,
+  lookupUserPhase,
+  releasingTombstone,
+  adoptionPending,
+  awaitPendingAdoption,
+  drainForShutdown,
 } from "./pool/manager.mjs";
+import { sandboxUsage } from "./pool/usage.mjs";
+import { restartSandbox } from "./pool/restart.mjs";
 import { dispatchExec } from "./exec/runner.mjs";
-import { attachListener, cancelExec, gcFinishedExecs } from "./exec/streams.mjs";
-import { snapshotCreate, snapshotRestore, snapshotRestoreFile, snapshotList, snapshotDiff, snapshotFileDiff } from "./snapshot/index.mjs";
+import { attachListener, cancelExec, gcFinishedExecs, interruptRunningExecs } from "./exec/streams.mjs";
+import { snapshotCreate, snapshotRestore, snapshotRestoreFile, snapshotList, snapshotDiff, snapshotFileDiff, snapshotChanges, snapshotWatch } from "./snapshot/index.mjs";
 import { createSshClient } from "./cube/ssh.mjs";
 import { relayRoutes } from "./relay/routes.mjs";
+import { createHostHistory, normalizeHistoryOwner } from "./snapshot/host-history.mjs";
+import { historyRoutes } from "./snapshot/history-routes.mjs";
 import { notifyWorkspaceChange } from "./shared/workspace-notify.mjs";
 import {
   registerLongLivedProcess,
@@ -44,7 +58,11 @@ import {
   listProcesses,
   gcExitedProcesses
 } from "./exec/processManager.mjs";
-import { getBackend } from "./cube/index.mjs";
+import { getBackend, getRelayBackend } from "./cube/index.mjs";
+import { listMachineTerminals } from "./terminal/machine-list.mjs";
+import { invoke as relayInvoke, machineSupportsOp } from "./relay/registry.mjs";
+import { healthzVerdict } from "./cube/tree-health.mjs";
+import { summarizeCloudAllocation } from "./pool/cloud-allocation.mjs";
 import { localAgentSessions } from "./agent/registry.mjs";
 import {
   openTerminal as openSandboxTerminal,
@@ -66,8 +84,8 @@ import { toWorkspaceRelativePath } from "./workspace/guard.mjs";
 import { notifyMemoryChange, probeMemorySync } from "./workspace/memorySync.mjs";
 import { notifySkillChange, skillNameOf, probeSkillSync } from "./workspace/skillSync.mjs";
 
-// A well-formed SHARED owner: `group:<gid>` (專案) or `org:<orgId>` (企業).
-const SHARED_OWNER_RE = /^(?:group|org):[A-Za-z0-9_-]+$/;
+// A well-formed SHARED owner: `group:<gid>` or `project:<pid>` (專案), or `org:<orgId>` (企業).
+const SHARED_OWNER_RE = /^(?:group|org|project):[A-Za-z0-9_-]+$/;
 
 /**
  * Is ownership enforced for this request? Always for a namespaced caller
@@ -103,6 +121,8 @@ function publicItem(entry, now = Date.now()) {
     workspace_id: entry.workspaceId,
     user_id: entry.userId || null,
     session_id: entry.sessionId || null,
+    // 這台的工作區屬於誰（user:／group:／project:／org:）—— 後台要分得出哪台算哪間公司的。
+    workspace_owner: entry.workspaceOwner || null,
     status: entry.status,
     // 這個沙盒**跑在誰的機器上**：null = 我們的雲端容器，"local"/"ssh" = 使用者
     // 自己的電腦。看的人一定要分得出來，因為兩者的意義完全不同：只有雲端的那些
@@ -200,15 +220,60 @@ function collectHandle(handle) {
   });
 }
 
+/**
+ * The workspace tree's state for /healthz. Only `host-premounted` has a tree this
+ * process depends on; every other mode reports `not_applicable`. Never throws:
+ * /healthz answering is itself a signal.
+ */
+async function cloudAllocationSummary() {
+  try {
+    return summarizeCloudAllocation(filerExposureReport(), await workspaceTreeHealth());
+  } catch {
+    return { allowed: null, code: null };
+  }
+}
+
+async function workspaceTreeHealth() {
+  if (config.mode !== "docker") return { state: "not_applicable", mode: config.mode };
+  try {
+    const { getHostMountManager } = await import("./cube/index.mjs");
+    const manager = getHostMountManager();
+    if (!manager || typeof manager.health !== "function") return { state: "not_applicable", mode: manager?.mode ?? "in-guest" };
+    return { mode: manager.mode, ...(await manager.health()) };
+  } catch (err) {
+    return { state: "unknown", code: "health_check_failed", reason: String(err?.message ?? err).slice(0, 200) };
+  }
+}
+
+/**
+ * 沙盒關著也能讀的版本歷史（snapshot/host-history.mjs）。同一個擁有者活著的沙盒，等它們排著的快照操作做完再讀。
+ * 池子裡 workspaceOwner 的寫法是 `user:<id>`／`group:…`，跟 normalizeHistoryOwner 一樣。
+ */
+const hostHistory = createHostHistory({
+  liveSandboxesFor: (owner) =>
+    listActive()
+      .filter((e) => normalizeHistoryOwner(e.workspaceOwner || (e.userId ? `user:${e.userId}` : "")) === owner)
+      .map((e) => e.sandboxId),
+});
+
 const routes = [
   {
     method: "GET",
     pattern: /^\/healthz\/?$/,
     requiresAuth: false,
     handler: async (req, res, ctx) => {
-      writeJson(res, 200, {
-        ok: true,
+      // 2026-11-12: 3.7 h of every allocation refused (workspace tree dead) while this
+      // said `ok: true`. The tree's state is part of health now — cube/tree-health.mjs.
+      const workspace = await workspaceTreeHealth();
+      const verdict = healthzVerdict(workspace, { failOnDeadTree: config.healthz?.failOnDeadTree === true });
+      writeJson(res, verdict.httpStatus, {
+        ok: verdict.ok,
+        status: verdict.status,
+        workspace,
         service: "sandbox-runtime",
+        // 分片 id（多台 docker 主機時設 SANDBOX_RUNTIME_SHARD_ID）。app／引擎探測時比對它，
+        // 對不上＝URL 指錯台，那一台就不拿來放新的使用者。
+        shardId: process.env.SANDBOX_RUNTIME_SHARD_ID || null,
         nativeAgents: true,
         cloudImage: process.env.SANDBOX_DOCKER_IMAGE || "cm-agent-sandbox:weed-mount",
         artifactId: NATIVE_ARTIFACT_ID,
@@ -239,6 +304,8 @@ const routes = [
   // the ownership backstop on purpose: the machine, not a sandbox, is the
   // resource, and the app already proved who owns it. See ADR-0004.
   ...relayRoutes,
+  // 沙盒關著也能看版本歷史與檢閱：/v1/users/:userId/workspace/history/*（snapshot/history-routes.mjs）。
+  ...historyRoutes({ hostHistory, enforceOwnership: () => config.enforceOwnership, writeJson }),
   {
     // 綁定機器用的一次性檢查 —— 「這台機器現在連不連得上」和「它上面有哪些
     // 資料夾」。刻意不經過 pool：這是綁定流程還沒有 session 時就要問的問題，
@@ -332,7 +399,7 @@ const routes = [
           count: items.length,
           now_ms: now,
           scope: isAdmin ? "platform" : "caller",
-          user_max_active: config.pool.userMaxActive,
+          user_max_active: effectiveUserMaxActive(),
           // 「這個部署現在是哪一種狀態」——唯讀，掛在這一支而不是新開一支。
           //
           // 為什麼是這裡：它已經要驗 internal token、已經是後台面板每 10 秒問
@@ -343,6 +410,10 @@ const routes = [
           // 只給平台管理員：這是部署層的事實，不是租戶資料。被濾成 caller 視角的
           // 呼叫者拿到 null，而那件事本身後台已經會說（scope）。
           filer_exposure: isAdmin ? filerExposureReport() : null,
+          // 「這台現在開不開得了雲端沙盒」——只有是非與錯誤代碼，給任何持 internal token 的呼叫者（批次 7.1 C1）。
+          // app 每一輪開始時讀它，雲端沙盒不能用時先在這一輪的提示裡講清楚。不帶 filer 位址、探測細節或修法：
+          // 那些仍只給平台管理員（上面那一欄）。被拒的使用者在配置時本來就會拿到同一個代碼。
+          cloud_allocation: await cloudAllocationSummary(),
         },
         ctx.requestId,
       );
@@ -425,10 +496,16 @@ const routes = [
       // the trusted BFF; anything else → personal (the user's own prefix), so
       // the personal path is unchanged. The runtime never resolves group
       // MEMBERSHIP (no DB) — the BFF re-verifies it before sending this.
+      // 2026-11-12 驗收：body 沒帶時退回 x-workspace-owner header（跟其他 user-workspace 路由同一條規則）。
+      // app 的 agent-code 一輪以前只把擁有者放在 header，這裡又只讀 body，專案對話的 bash 於是掛到使用者
+      // 個人的前綴，跟走儲存 API 的檔案工具看到兩個不同的 workspace。header 與 body 都在時以 body 為準。
+      const headerOwner = resolveWorkspaceOwner(req, null);
       const workspaceOwner =
         typeof workspace_owner === "string" && SHARED_OWNER_RE.test(workspace_owner)
           ? workspace_owner
-          : (user_id ? `user:${user_id}` : null);
+          : headerOwner.isShared
+            ? headerOwner.owner
+            : (user_id ? `user:${user_id}` : null);
       // Ownership backstop for allocate: the new sandbox is stamped with
       // `user_id`, so a caller must not be able to mint a sandbox owned by a
       // user they aren't acting for. When enforcing, require the on-behalf-of
@@ -537,7 +614,18 @@ const routes = [
       // someone else's (confirmed live 2026-09-02). See exec/exec-scope.test.mjs.
       const attached = attachListener(ctx.params.execId, res, { sandboxId: ctx.params.id });
       if (!attached) {
-        throw new SandboxError("not_found", `exec ${ctx.params.execId} not found`, 404);
+        // On a sandbox this process ADOPTED at boot, an exec id it has never
+        // seen is almost certainly one the previous process started: its
+        // stream died with that process. Say so, so the caller does not read a
+        // bare 404 as "the command never existed" (it may still be running).
+        let adopted = false;
+        try { adopted = getActive(ctx.params.id)?.adopted === true; } catch { adopted = false; }
+        throw new SandboxError(
+          "not_found",
+          `exec ${ctx.params.execId} not found`,
+          404,
+          adopted ? { reason: "runtime_restarted", retryable: true, sandbox_kept: true } : undefined,
+        );
       }
     }
   },
@@ -636,6 +724,7 @@ const routes = [
       const result = await localAgentSessions.open(ctx.params.id, getBackend(ctx.params.id), {
         cwd: body?.cwd, model: body?.model, runtime: body?.runtime,
         approval: typeof body?.approval === "string" ? body.approval : null,
+        shared: body?.shared === true,
       });
       writeJson(res, 201, result, ctx.requestId);
     },
@@ -702,6 +791,28 @@ const routes = [
     pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/terminals\/?$/,
     handler: async (req, res, ctx) => {
       writeJson(res, 200, { terminals: listTerminals(ctx.params.id) }, ctx.requestId);
+    }
+  },
+  {
+    // 一台電腦上這個人現在開著的終端機（跨沙盒），給「終端機滿了」的清單用。
+    // 參數刻意不叫 `id`（會被通用的沙盒 ownership 當成沙盒編號）；只列呼叫者自己的。
+    method: "GET",
+    pattern: /^\/v1\/machines\/(?<machineId>[^/]+)\/terminals\/?$/,
+    handler: async (req, res, ctx) => {
+      const caller = resolveCallerUserId(req, ctx.auth?.claims);
+      let sandboxes = [];
+      try { sandboxes = await getRelayBackend().listSandboxes(); } catch { sandboxes = []; }
+      const args = { sandboxes, machineId: ctx.params.machineId, caller, enforceOwnership: config.enforceOwnership, listTerminals };
+      // 有沒有在跑東西：這個人在這台電腦上真的有開著的才問 daemon（唯讀、不要票）。舊 daemon 沒有這個 op、或問不到 → 少這一欄。
+      let status = null;
+      if (listMachineTerminals(args).length > 0 && machineSupportsOp(ctx.params.machineId, "terminalStatus")) {
+        try {
+          const r = await relayInvoke({ machineId: ctx.params.machineId, op: "terminalStatus", args: {}, timeoutMs: 3_000 });
+          if (r?.ok && Array.isArray(r.output?.terminals)) status = r.output.terminals;
+        } catch { status = null; }
+      }
+      const terminals = listMachineTerminals({ ...args, status });
+      writeJson(res, 200, { terminals }, ctx.requestId);
     }
   },
   {
@@ -789,14 +900,40 @@ const routes = [
     method: "POST",
     pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/snapshot\/?$/,
     handler: async (req, res, ctx) => {
-      const result = await snapshotCreate(ctx.params.id);
+      // Body (optional): { session, phase: "pre"|"end" } —— 誰拍的，見 snapshot/index.mjs 的 snapshotLabel。
+      // 舊的呼叫端不帶 body（或帶 `{}`），照舊拍一張沒有標籤的。
+      const body = await readJsonBody(req).catch(() => null);
+      const result = await snapshotCreate(ctx.params.id, {
+        session: typeof body?.session === "string" ? body.session : undefined,
+        phase: typeof body?.phase === "string" ? body.phase : undefined,
+        // `exec` 才有：這個對話確認要改的別的對話的檔（記在標籤裡，見 snapshotLabel）。
+        accepted: Array.isArray(body?.accepted) ? body.accepted : undefined,
+      });
+      writeJson(res, 200, result, ctx.requestId);
+    }
+  },
+  {
+    // 共用工作區的指令守門（app 的 lib/agent-code/exec-overwrite-guard.ts）：只看「別的對話的檔」
+    // 從 base 之後有沒有被改／刪，不走整個工作區。Body: { base, paths: string[], legacy?: boolean }。
+    // 回 { base, mode, legacy, files: [{ path, status, legacy }], truncated }，見 snapshot/index.mjs 的 snapshotWatch。
+    method: "POST",
+    pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/snapshot\/watch\/?$/,
+    handler: async (req, res, ctx) => {
+      const body = await readJsonBody(req).catch(() => null);
+      const result = await snapshotWatch(ctx.params.id, String(body?.base || ""), {
+        paths: Array.isArray(body?.paths) ? body.paths : [],
+        legacy: body?.legacy === true,
+      });
       writeJson(res, 200, result, ctx.requestId);
     }
   },
   {
     // O10 — restore /workspace to a prior snapshot hash. DESTRUCTIVE:
-    // overwrites/removes files not in the snapshot tree (the caller's
-    // revert flow confirms with the user first). Body: { hash }.
+    // overwrites/removes files not in the snapshot tree. 2026-11-12: OFF unless
+    // SANDBOX_WHOLE_TREE_RESTORE=on (410 whole_tree_restore_disabled) — the
+    // workspace is shared by every conversation of its owner, and this resets
+    // all of them. Nothing in the app calls it; restore-file is the path.
+    // Body: { hash }.
     method: "POST",
     pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/snapshot\/restore\/?$/,
     handler: async (req, res, ctx) => {
@@ -835,6 +972,13 @@ const routes = [
     handler: async (req, res, ctx) => {
       const base = ctx.url.searchParams.get("base") || "";
       const path = ctx.url.searchParams.get("path") || "";
+      // ?names=1 → { base, files: [{ path, status }] | null }：只要名字與狀態、不偵測改名、便宜
+      // （共用工作區的指令守門每個指令都問一次，見 snapshot/index.mjs 的 snapshotChanges）。
+      if (ctx.url.searchParams.get("names") === "1") {
+        if (path) throw new SandboxError("bad_request", "names=1 cannot be combined with path", 400);
+        writeJson(res, 200, await snapshotChanges(ctx.params.id, base), ctx.requestId);
+        return;
+      }
       const result = path
         ? await snapshotFileDiff(ctx.params.id, base, path)
         : await snapshotDiff(ctx.params.id, base);
@@ -848,7 +992,11 @@ const routes = [
     method: "GET",
     pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/snapshots\/?$/,
     handler: async (req, res, ctx) => {
-      const result = await snapshotList(ctx.params.id, ctx.url.searchParams.get("limit"), ctx.url.searchParams.get("path") || "");
+      // ?detail=1 → 每一筆多帶標籤與動到的路徑（給「這個檔是誰改的」用；不收掉空的 commit）。
+      const result = await snapshotList(ctx.params.id, ctx.url.searchParams.get("limit"), ctx.url.searchParams.get("path") || "", {
+        detail: ctx.url.searchParams.get("detail") === "1",
+        before: ctx.url.searchParams.get("before") || "",
+      });
       writeJson(res, 200, result, ctx.requestId);
     }
   },
@@ -1047,7 +1195,26 @@ const routes = [
     pattern: /^\/v1\/pool\/policy\/?$/,
     handler: async (req, res, ctx) => {
       const policy = getPoolPolicy();
-      writeJson(res, 200, { policy, effectiveTotalMax: effectiveTotalMax(policy), host: measureHost() }, ctx.requestId);
+      writeJson(res, 200, { policy, effectiveTotalMax: effectiveTotalMax(policy), host: measureHost(), resourceDefaults: envResourceDefaults() }, ctx.requestId);
+    }
+  },
+  {
+    // app 推送每間公司的沙盒上限（平台後台 ▸ 組織，pool/org-caps.mjs）：誰算哪間公司、上限多少都是
+    // app 算好的，這裡只數、只在「要開新的一台」時擋。整包合法才收；亂值回 400，不改現狀。
+    method: "POST",
+    pattern: /^\/v1\/pool\/org-caps\/?$/,
+    handler: async (req, res, ctx) => {
+      const body = await readJsonBody(req).catch(() => null);
+      if (!setOrgCaps(body)) throw new SandboxError("bad_request", "orgs must map <orgId> to { max: non-negative integer, owners: [org|group|project:<id>] }", 400);
+      writeJson(res, 200, orgSandboxUsage(), ctx.requestId);
+    }
+  },
+  {
+    // 每間公司的上限與此刻活著的雲端沙盒數（公司後台的使用率條）。只有數字，沒有誰在用。
+    method: "GET",
+    pattern: /^\/v1\/pool\/org-caps\/?$/,
+    handler: async (req, res, ctx) => {
+      writeJson(res, 200, orgSandboxUsage(), ctx.requestId);
     }
   },
   {
@@ -1252,7 +1419,10 @@ const routes = [
       // delete is the MAIN way `.opencode` / `.unieai` would be wiped wholesale,
       // so block the system container dirs here too. `.opencode/skills/<name>`
       // (one skill) stays deletable for the skill manager.
-      if (isSystemDeleteProtected(relPath)) {
+      // 技能解除安裝（app 簽的短命授權，綁使用者＋slug＋工作區）是唯一能放行
+      // `.unieai/skills/<slug>` 的東西；引擎、DSH、agent 簽不出來。
+      const skillUninstallGranted = verifySkillUninstallGrant(req, { userId, relPath, owner: isShared ? owner : "" });
+      if (isSystemDeleteProtected(relPath, { skillUninstallGranted })) {
         throw new SandboxError("protected_path",
           `"${relPath}" is a protected system folder and cannot be deleted. ` +
           `To remove a single skill or memory, delete its specific item instead.`, 403);
@@ -1328,6 +1498,49 @@ const routes = [
     }
   },
   {
+    // 一輪還在跑：app 每分鐘來說一聲「還在用」（lib/agent-next/sandbox-keepalive.ts）。模型在想、只讀寫檔案的時候
+    // 沙盒裡沒有指令在跑，閒置計時照走，長的一輪中途會被回收、下一個指令再開一台（roy 2026-10-29「這樣比重新裝更快」）。
+    // ownership 照 /v1/sandboxes/:id 那一套（params.id → 沙盒的主人）。不存在就 404，不替誰開機。
+    method: "POST",
+    pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/touch\/?$/,
+    handler: async (_req, res, ctx) => {
+      if (!getActive(ctx.params.id)) throw new SandboxError("sandbox_not_found", `sandbox ${ctx.params.id} not found`, 404);
+      touchActivity(ctx.params.id, "turn");
+      writeJson(res, 200, { sandbox_id: ctx.params.id, touched: true }, ctx.requestId);
+    }
+  },
+  {
+    // 原地重開（docker restart）：行程全部重來、容器／id／檔案留著。行程數被殭屍塞滿時
+    // 唯一的解法（pool/restart.mjs）。ownership 照 /v1/sandboxes/:id 那一套。
+    method: "POST",
+    pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/restart\/?$/,
+    handler: async (_req, res, ctx) => {
+      const result = await restartSandbox(ctx.params.id);
+      writeJson(res, 200, result, ctx.requestId);
+    }
+  },
+  {
+    // 概覽「環境」卡：階段＋CPU／記憶體。唯讀，不算活動（pool/usage.mjs）。
+    // ownership 照 /v1/sandboxes/:id 那一套（params.id → 沙盒的主人）。
+    method: "GET",
+    pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/usage\/?$/,
+    handler: async (req, res, ctx) => {
+      const tombstone = releasingTombstone(ctx.params.id);
+      if (tombstone && !transientVisible(req, ctx, { tombstone })) {
+        throw new SandboxError("sandbox_not_found", `sandbox ${ctx.params.id} not found`, 404);
+      }
+      const usage = await sandboxUsage(ctx.params.id);
+      writeJson(res, 200, {
+        sandbox_id: ctx.params.id,
+        phase: usage.phase,
+        cpu: usage.cpu,
+        memory: usage.memory,
+        idleAt: usage.idleAt,
+        ttlAt: usage.ttlAt,
+      }, ctx.requestId);
+    }
+  },
+  {
     method: "DELETE",
     pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/?$/,
     // 後台「釋放這個沙盒」要跨租戶，所以這一條（**只有這一條**帶 id 的路）允許
@@ -1346,9 +1559,10 @@ const routes = [
     method: "GET",
     pattern: /^\/v1\/sessions\/(?<sessionId>[^/]+)\/sandbox\/?$/,
     handler: async (req, res, ctx) => {
-      const entry = findSessionSandbox(ctx.params.sessionId);
-      if (!entry) throw new SandboxError("not_found", `no sandbox for session ${ctx.params.sessionId}`, 404);
-      writeJson(res, 200, sandboxLookupBody(entry), ctx.requestId);
+      // 開機中／關機中也要答得出來（概覽的環境卡），而不是 404 —— 這兩段時間沒有 sandbox_id。
+      const hit = lookupSessionPhase(ctx.params.sessionId);
+      if (!hit || !transientVisible(req, ctx, hit)) throw new SandboxError("not_found", `no sandbox for session ${ctx.params.sessionId}`, 404);
+      writeJson(res, 200, phaseLookupBody(hit), ctx.requestId);
     }
   },
   {
@@ -1363,9 +1577,9 @@ const routes = [
     pattern: /^\/v1\/users\/(?<userId>[^/]+)\/sandbox\/?$/,
     handler: async (req, res, ctx) => {
       const { owner } = resolveWorkspaceOwner(req, ctx.params.userId);
-      const entry = findUserSandbox(ctx.params.userId, owner);
-      if (!entry) throw new SandboxError("not_found", `no live sandbox for ${ctx.params.userId}`, 404);
-      writeJson(res, 200, sandboxLookupBody(entry), ctx.requestId);
+      const hit = lookupUserPhase(ctx.params.userId, owner);
+      if (!hit) throw new SandboxError("not_found", `no live sandbox for ${ctx.params.userId}`, 404);
+      writeJson(res, 200, phaseLookupBody(hit), ctx.requestId);
     }
   }
 ];
@@ -1382,6 +1596,27 @@ function sandboxLookupBody(entry) {
     status: entry.status,
     machine_kind: entry.machineKind || null,
   };
+}
+
+/**
+ * 查詢結果加上階段。開機中（佔位）與關機中（墓碑）**沒有** sandbox_id —— 拿到的人不該
+ * 對一台還沒好、或正在拆的沙盒下指令；只看 sandbox_id 的舊呼叫端因此照舊當作「沒有」。
+ */
+function phaseLookupBody(hit) {
+  if (hit.entry) return { ...sandboxLookupBody(hit.entry), phase: hit.phase };
+  const t = hit.placeholder || hit.tombstone;
+  return { sandbox_id: null, workspace_id: null, status: hit.phase, machine_kind: t?.machineKind || null, phase: hit.phase };
+}
+
+/**
+ * 佔位／墓碑不在 active 裡，通用的 ownership 那一段找不到它（resourceExists=false 就放行到
+ * handler）。所以這裡自己補：強制隔離時，不是它的主人就當作不存在。
+ */
+function transientVisible(req, ctx, hit) {
+  if (hit.entry || !config.enforceOwnership) return true;
+  const caller = resolveCallerUserId(req, ctx.auth?.claims);
+  const owner = (hit.placeholder || hit.tombstone)?.userId || null;
+  return !!caller && owner === caller;
 }
 
 // Infer a route's tenant-ownership scope from its matched URL params. Returns
@@ -1436,6 +1671,15 @@ async function handleRequest(req, res) {
     if (!auth.ok) {
       log("warn", "sandbox.auth_rejected", { requestId, reason: auth.reason, path: url.pathname });
       return writeError(res, new SandboxError("unauthorized", "Invalid or missing internal token", 401, { reason: auth.reason }), requestId);
+    }
+
+    // Boot-time adoption still registering the previous process's sandboxes:
+    // a route that addresses one by id / session / user waits for it (bounded
+    // by SANDBOX_ADOPT_WAIT_MS) — both the ownership check below and the
+    // handler would otherwise answer 404 for a sandbox that is about to be
+    // back, and the caller's recovery for that 404 is to allocate another.
+    if (adoptionPending() && (params.id || params.sessionId || params.userId)) {
+      await awaitPendingAdoption();
     }
 
     // Caller namespaces (shared/callers.mjs). A namespaced caller is held to
@@ -1561,6 +1805,30 @@ const server = http.createServer((req, res) => {
 });
 
 /**
+ * The on|off switches refuse anything else at boot (team rule: explicit
+ * switches, no guessing). See config.mjs parseSwitch.
+ */
+function assertSwitchesValid(pool = config.pool) {
+  const errors = [
+    pool.adoptOnBootError, pool.adoptRequireCurrentImageError, pool.adoptEnforceLimitsError,
+    pool.adoptDeferReapUntilPolicyError, pool.adoptPolicyGraceError,
+    config.healthz?.failOnDeadTreeError,
+  ].filter(Boolean);
+  if (errors.length) {
+    throw new SandboxError("config_error", errors.join("; "), 500);
+  }
+  log("info", "sandbox.adopt_config", {
+    adoptOnBoot: pool.adoptOnStart ? "on" : "off",
+    source: pool.adoptOnBootSource,
+    requireCurrentImage: pool.adoptRequireCurrentImage ? "on" : "off",
+    enforceLimits: pool.adoptEnforceLimits ? "on" : "off",
+    waitMs: pool.adoptWaitMs,
+    deferReapUntilPolicy: pool.adoptDeferReapUntilPolicy === false ? "off" : "on",
+    policyGraceMs: pool.adoptPolicyGraceMs,
+  });
+}
+
+/**
  * Fail-closed boot guard on the execution backend. The default SANDBOX_MODE is
  * "docker" (weed-mount FUSE isolation). This guard refuses to start if an
  * operator has somehow selected a NON-isolated mode under multi-tenant
@@ -1613,6 +1881,7 @@ function assertSandboxModeSafe() {
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
 try {
   assertSandboxModeSafe();
+  assertSwitchesValid();
 } catch (err) {
   log("error", "sandbox.boot_aborted", { message: err?.message || String(err) });
   process.exit(1);
@@ -1620,18 +1889,15 @@ try {
 
 startReaper();
 
-// Boot-time orphan reap (docker mode): containers from a previous
-// sandbox-runtime process are unreachable (the pool map died with it) but keep
-// consuming host RAM — kill them now. Fire-and-forget; the workspace itself is
-// durable in S3 so nothing user-visible is lost.
+// Boot-time orphan handling (docker mode): containers from a previous
+// sandbox-runtime process are not in the new pool map. By default they are
+// ADOPTED back into it (pool/manager.mjs adoptOrphanSandboxes) so a deploy no
+// longer kills running user work; the ones that cannot be adopted — and all of
+// them when SANDBOX_ADOPT_ON_BOOT=off — are reaped as before.
 if (config.mode === "docker") {
   // Fail the boot on a bad SANDBOX_INSTANCE, rather than on the first allocate.
   const { resolveSandboxInstance } = await import("./cube/docker.mjs");
   resolveSandboxInstance();
-  import("./cube/docker.mjs")
-    .then(({ reapOrphanContainers }) => reapOrphanContainers())
-    .catch((err) => log("warn", "sandbox.orphan_reap_skipped", { error: err?.message || String(err) }));
-
   // Host-mount mode only: clear the mounts a previous process left behind.
   // This is NOT cosmetic. A weed process that died with its host leaves its
   // `fuse.seaweedfs` line in /proc/mounts while every syscall against the path
@@ -1639,7 +1905,7 @@ if (config.mode === "docker") {
   // not connected" — an empty, broken /workspace with no error at allocate
   // time. reconcile() probes each mount for liveness (not just presence) and
   // unmounts the corpses so the next allocate mounts cleanly.
-  import("./cube/index.mjs")
+  const hostMountReconciled = import("./cube/index.mjs")
     .then(async ({ getHostMountManager }) => {
       const hostMount = getHostMountManager();
       if (!hostMount) return;
@@ -1652,6 +1918,20 @@ if (config.mode === "docker") {
       });
     })
     .catch((err) => log("warn", "sandbox.host_mount_reconcile_failed", { error: err?.message || String(err) }));
+
+  // SANDBOX_ADOPT_ON_BOOT=on|off (default on; legacy SANDBOX_ADOPT_ON_START): containers left by the previous
+  // process are ADOPTED back into the pool (processes, /tmp, workspace keep
+  // running) and only the ones that cannot be vouched for are reaped. Adoption
+  // waits for the host-mount reconcile above, because it re-takes holds on the
+  // mounts that reconcile adopts; it is registered synchronously here, so an
+  // allocate that arrives meanwhile waits for it. Off = the old reap, unchanged.
+  handleBootOrphans({ after: hostMountReconciled });
+
+  // 「依主機負載動態調整 CPU」（平台設定的開關，pool/cpu-tuner.mjs）。計時器一直在跑，但開關關著
+  // （預設）時它什麼都不做 —— 只會把它自己改過的沙盒改回固定值。
+  Promise.all([import("./pool/cpu-tuner.mjs"), import("./pool/manager.mjs"), import("./cube/index.mjs")])
+    .then(([{ startCpuTuner }, { listCloudSandboxIds }, { getBackend }]) => startCpuTuner({ list: listCloudSandboxIds, backendOf: getBackend }))
+    .catch((err) => log("warn", "sandbox.cpu_tuner_start_failed", { error: err?.message || String(err) }));
 
   // Pin the sandbox image against kubelet's own garbage collector, then keep
   // re-checking hourly. 2026-09-26/27: this host's k3s runs `--docker`, so
@@ -1706,32 +1986,44 @@ function shutdown(signal) {
   log("info", "sandbox.shutdown", { signal });
   stopReaper();
   clearInterval(execGcTimer);
-  // Take the host mounts down with the process. Left mounted, a mount whose
-  // server just died stays in the mount table returning ENOTCONN — and in the
-  // compose bundle the mounts propagate to the HOST (rshared), so every
-  // `docker compose down` left dead FUSE mounts there until the next boot's
-  // reconcile. Capped so a hung unmount cannot hold the stop past docker's
-  // 10 s; the reconcile at boot still clears whatever this misses.
+  // (1) End every open exec stream with a real exit frame (runtime_restarting,
+  // retryable) — otherwise those SSE responses keep server.close() waiting
+  // until the hard exit cuts them mid-frame. (2) Stop accepting connections.
+  // (3) In parallel, give releases already in flight a moment to finish.
   //
-  // The sandboxes go first. They are siblings on the host's dockerd, so they
-  // outlive this process: `compose down` used to leave them running, each one
-  // holding a mount that was about to die (bundle smoke 2026-10-24). And their
-  // binds keep the mounts busy, so unmounting before removing them fails.
-  // Only this deployment's (reapOrphanContainers filters on its instance).
+  // Then CAC's part. With adoption on (SANDBOX_ADOPT_ON_BOOT, the copilot-v2
+  // default) the sandboxes and their host mounts are LEFT for the next process
+  // to adopt — removing them would throw away the user work adoption exists to
+  // keep. With adoption off (the compose bundle sets it off) shutdown removes
+  // this instance's sandboxes, then unmounts: they are siblings on the host's
+  // dockerd and outlive this process, and `compose down` used to leave them
+  // running, each holding a mount that was about to die (bundle smoke
+  // 2026-10-24); left mounted, the mounts propagate to the HOST (rshared) as
+  // dead FUSE mounts. Only this deployment's (reapOrphanContainers filters on
+  // its instance). Each step is capped; the compose bundle gives the stop 20 s.
+  const interrupt = () => {
+    try { interruptRunningExecs(); } catch (err) { log("warn", "sandbox.shutdown_interrupt_failed", { message: err?.message || String(err) }); }
+  };
+  interrupt();
+  setTimeout(() => { interrupt(); process.exit(1); }, 13_000).unref();
   const capped = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(r, ms).unref())]);
-  const removeSandboxes = config.mode === "docker"
+  const closed = new Promise((resolve) => server.close(() => resolve()));
+  const keepForAdoption = config.pool.adoptOnStart === true;
+  const removeSandboxes = () => (config.mode === "docker" && !keepForAdoption
     ? import("./cube/docker.mjs")
       .then(({ reapOrphanContainers }) => reapOrphanContainers({ reason: "shutdown" }))
       .catch((err) => log("warn", "sandbox.shutdown_reap_failed", { error: err?.message || String(err) }))
-    : Promise.resolve();
-  const unmount = () => import("./cube/index.mjs")
-    .then(({ getHostMountManager }) => getHostMountManager()?.shutdown?.())
-    .catch((err) => log("warn", "sandbox.host_mount_shutdown_failed", { error: err?.message || String(err) }));
-  capped(removeSandboxes, 6000)
-    .then(() => capped(unmount(), 5000))
-    .finally(() => server.close(() => process.exit(0)));
-  // Past both caps. The compose bundle gives the stop 20 s (stop_grace_period).
-  setTimeout(() => process.exit(1), 13_000).unref();
+    : Promise.resolve());
+  const unmount = () => (keepForAdoption
+    ? Promise.resolve()
+    : import("./cube/index.mjs")
+      .then(({ getHostMountManager }) => getHostMountManager()?.shutdown?.())
+      .catch((err) => log("warn", "sandbox.host_mount_shutdown_failed", { error: err?.message || String(err) })));
+  capped(drainForShutdown({ timeoutMs: 5_000 }).catch(() => {}), 5_500)
+    .then(() => capped(removeSandboxes(), 6_000))
+    .then(() => capped(unmount(), 5_000))
+    .then(() => capped(closed, 1_000))
+    .finally(() => process.exit(0));
 }
 
 process.on("SIGINT", () => shutdown("SIGINT"));
@@ -1741,4 +2033,4 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 // matchRoute is exported for tests that must prove a route exists before
 // asserting it is refused (a missing route answers 404 for every caller).
-export { server, handleRequest, assertSandboxModeSafe, matchRoute };
+export { server, handleRequest, assertSandboxModeSafe, assertSwitchesValid, matchRoute };

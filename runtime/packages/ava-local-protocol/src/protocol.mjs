@@ -119,6 +119,8 @@ export const OPS = Object.freeze([
    */
   "readFileBytes",
   "terminalOpen", "terminalInput", "terminalResize", "terminalSignal", "terminalClose", "terminalReplay",
+  /** terminalStatus {} → { terminals: [{ id, foreground, command, idleMs }] }，唯讀。舊 daemon 沒有就不問。 */
+  "terminalStatus",
   "mcpList", "mcpCall",
   /**
    * 本機代理（DSH 跑在使用者自己的電腦上）。

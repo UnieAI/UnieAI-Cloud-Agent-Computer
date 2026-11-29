@@ -15,8 +15,8 @@ scripts/bundle-smoke.sh   # the bundle end to end (needs the two images built â€
 ```
 
 The first two must be green. "Green" means 0 fail. Read the skip count too:
-standalone skips 11 (3 cross-repo contracts, the Docker round trip, the 7 real
-S3-mount tests), with `COPILOT_V2_ROOT` it skips 8. A different number means a
+standalone skips 12 (3 cross-repo contracts, the Docker round trip, the 7 real
+S3-mount tests, the real-NTFS junction test), with `COPILOT_V2_ROOT` it skips 9. A different number means a
 test started skipping silently.
 
 `COPILOT_V2_ROOT` must be a checkout of what production runs (origin/ava, e.g.
@@ -123,6 +123,8 @@ a separate change, not something to do on the side.
 | `compose down` left the sandbox containers running (they are siblings on the host's dockerd), each holding a dying mount; the smoke's cleanup filtered on `label=sandbox-id`, a label that does not exist, so nobody noticed | Shutdown removes this instance's sandboxes, then unmounts (`stop_grace_period: 20s`). The smoke leaves one sandbox allocated and fails if any survives `down` | `scripts/bundle-smoke.sh` |
 | "Nothing left behind" was checked by container NAME (`cac-smoke`), and sandbox names are `docker-<id>` | Check leftovers by the labels the code sets, never by a name you assume | this file |
 | The runtime image ran `npm install â€¦ \|\| true` (a failed install still made an image) and copied the host's `node_modules` (no `.dockerignore`) | `npm ci --omit=dev` plus an import check; `.dockerignore` keeps node_modules, `.git` and `.env` out | `docker/sandbox-runtime/Dockerfile` |
+| The 2026-11-29 sync from copilot-v2 brought its restart adoption, which takes a container with NO instance label as its own (pre-label upgrade). On a dockerd shared with copilot-v2 production that container is copilot-v2's | Adoption and reaping select by instance label equality only (`selectOwnSandboxes`); an unlabeled container is neither adopted nor removed | `cube/sandbox-instance.test.mjs`, `cube/docker-adopt.test.mjs` |
+| A 3-way merge of `buildDockerRunArgs` kept the `instance` parameter from both sides: "Duplicate parameter name", and 45 test files failed to load | After a sync, `node --check` every merged file before running the suite | this file |
 | `harness-server.cjs` looked like part of the sandbox image, but it is copilot-v2's agent harness, built from its `runtime/apps/ava-local` | The sandbox template image belongs to the caller. CAC runs whatever `SANDBOX_DOCKER_IMAGE` says | this file |
 
 ## Working on the shared machine

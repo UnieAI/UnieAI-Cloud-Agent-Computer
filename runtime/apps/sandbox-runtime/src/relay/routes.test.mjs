@@ -497,3 +497,54 @@ test("browser preparation crosses the real relay route; changes require approval
     assert.deepEqual(await (await setup).json(),{ok:true,output:{ready:true}});
   } finally {await daemon.close();server.closeAllConnections();server.close();}
 });
+
+// ---------------------------------------------------------------------------
+// selfCheckEcho（批次 7.1 平台自我檢驗）：收意圖、伺服器組指令 —— 呼叫端帶什麼 command 都沒用。
+// ---------------------------------------------------------------------------
+
+test("selfCheckEcho: the device receives exactly `echo rabi-selfcheck-<runId>`, whatever command the caller sends", async () => {
+  _resetForTest();
+  const { server, base } = await startServer();
+  try {
+    const daemon = await openStream(base, "m-sc");
+    await daemon.next();
+    const runId = "0f1e2d3c-4b5a-6978-8a9b-0c1d2e3f4a5b";
+    const pending = post(base, "/v1/relay/machines/m-sc/invoke", {}, { op: "selfCheckEcho", args: { runId, command: "rm -rf ~", kind: "bash" } });
+    const inv = await daemon.next();
+    assert.equal(inv.op, "exec");
+    assert.equal(inv.args.command, `echo rabi-selfcheck-${runId}`);
+    assert.equal(inv.args.sandbox, false);
+    assert.equal(inv.approval, undefined, "唯讀的 echo 不帶核准票");
+    await post(base, "/v1/relay/result", { "x-machine-id": "m-sc" }, { id: inv.id, ok: true, partial: true, output: { stream: "stdout", data: `rabi-selfcheck-${runId}\n` } });
+    await post(base, "/v1/relay/result", { "x-machine-id": "m-sc" }, { id: inv.id, ok: true, output: { exit: { code: 0, signal: null } } });
+    const r = await (await pending).json();
+    assert.equal(r.ok, true);
+    assert.equal(r.output.stdout.trim(), `rabi-selfcheck-${runId}`);
+    assert.equal(r.output.exitCode, 0);
+    daemon.close();
+  } finally {
+    server.close();
+  }
+});
+
+test("selfCheckEcho: a runId that could carry shell syntax is refused at the door (400), nothing reaches the device", async () => {
+  _resetForTest();
+  const { server, base } = await startServer();
+  try {
+    const daemon = await openStream(base, "m-sc2");
+    await daemon.next();
+    for (const runId of ["abc12345; rm -rf ~", "ABCDEF12", "$(id)aaaaaa", "", undefined, "12345678\nid"]) {
+      const res = await post(base, "/v1/relay/machines/m-sc2/invoke", {}, { op: "selfCheckEcho", args: { runId } });
+      assert.equal(res.status, 400, JSON.stringify(runId));
+    }
+    // 合法的對照組：同一扇門、同一台機器，格式對的 runId 會送到 device —— 上面的 400 不是因為這扇門根本不開。
+    const ok = post(base, "/v1/relay/machines/m-sc2/invoke", {}, { op: "selfCheckEcho", args: { runId: "deadbeef-0001" } });
+    const inv = await daemon.next();
+    assert.equal(inv.args.command, "echo rabi-selfcheck-deadbeef-0001");
+    await post(base, "/v1/relay/result", { "x-machine-id": "m-sc2" }, { id: inv.id, ok: true, output: { exit: { code: 0, signal: null } } });
+    assert.equal((await ok).status, 200);
+    daemon.close();
+  } finally {
+    server.close();
+  }
+});

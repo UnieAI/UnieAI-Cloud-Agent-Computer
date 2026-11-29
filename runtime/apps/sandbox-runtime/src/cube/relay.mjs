@@ -129,6 +129,9 @@ const ERROR_MAP = {
   machine_disconnected: ["machine_offline", 503],
   machine_timeout: ["machine_timeout", 504],
   machine_send_failed: ["machine_offline", 503],
+  // 斷線時正在跑、結果沒回來（relay/registry.mjs 的 `orphans`，2026-11-12 驗收）。**不在**
+  // TRANSPORT_FAILURES 裡：不知道跑了沒的寫入不可以自動重送。
+  outcome_unknown: ["machine_outcome_unknown", 502],
   // ── 本機代理會話（L3）────────────────────────────────────────────────
   //
   // 這幾個不在表裡的時候，daemon 講的話會被收斂成 `machine_error` / 502 ——
@@ -186,6 +189,16 @@ export function createRelayClient({
 } = {}) {
   /** sandboxId -> { machineId, root, userId, sessionId, createdAt, running: Map<execId, handle> } */
   const sandboxes = new Map();
+
+  function agentScopeOf(entry) {
+    return `${entry.userId ?? ""}\0${entry.machineId}\0${entry.root ?? ""}`;
+  }
+
+  function scopePeer(scope, excludeSandboxId) {
+    if (!scope) return null;
+    for (const [id, e] of sandboxes) if (id !== excludeSandboxId && agentScopeOf(e) === scope) return id;
+    return null;
+  }
 
   function getSandbox(sandboxId) {
     const entry = sandboxes.get(sandboxId);
@@ -296,10 +309,33 @@ export function createRelayClient({
       return { sandboxId, workspaceId: sessionId || sandboxId, workspaceDir: root || "/" };
     },
 
+    /**
+     * 共用代理行程的範圍：同一個使用者、同一台機器、同一個資料夾。
+     * 不認得的 sandbox 回 null（不丟例外 —— registry 拿它來比對，比不到就是不准）。
+     */
+    agentScope(sandboxId) {
+      const entry = sandboxes.get(sandboxId);
+      return entry ? agentScopeOf(entry) : null;
+    },
+
+    /** 同範圍、還活著的另一個 sandbox（排除 excludeSandboxId），沒有就 null。 */
+    agentScopePeer(scope, excludeSandboxId) {
+      return scopePeer(scope, excludeSandboxId);
+    },
+
     async destroySandbox(sandboxId) {
       const entry = sandboxes.get(sandboxId);
       if (!entry) return;
-      for (const handle of entry.running.values()) {
+      // 共用的代理行程還有別的對話在用 → 把它交給同範圍的另一個 sandbox，
+      // 不取消。只有沒有人接手時才照舊關掉。
+      const peer = scopePeer(agentScopeOf(entry), sandboxId);
+      for (const [id, handle] of entry.running) {
+        if (handle.shared && peer) {
+          handle.holder = peer;
+          sandboxes.get(peer).running.set(id, handle);
+          log("info", "relay.agent_rebound", { from: sandboxId, to: peer });
+          continue;
+        }
         try { handle.cancel(); } catch { /* best-effort */ }
       }
       sandboxes.delete(sandboxId);
@@ -312,6 +348,7 @@ export function createRelayClient({
     async listSandboxes() {
       return [...sandboxes.entries()].map(([sandboxId, e]) => ({
         sandboxId, workspaceId: e.sessionId || sandboxId, createdAt: e.createdAt, machineId: e.machineId,
+        userId: e.userId ?? null, sessionId: e.sessionId ?? null, root: e.root ?? null,
       }));
     },
 
@@ -695,7 +732,7 @@ export function createRelayClient({
      *    / `model_credential_not_scoped` 都是一個來回就回得來的。在窗內收到
      *    失敗就丟出來，而不是交出一個馬上就死的 session。
      */
-    async openAgentSession(sandboxId, { cwd, env = {}, model = null, runtime = null, patchFile = null, approval = null } = {}) {
+    async openAgentSession(sandboxId, { cwd, env = {}, model = null, runtime = null, patchFile = null, approval = null, shared = false } = {}) {
       const entry = getSandbox(sandboxId);
       if (runtime && !supportsNativeAgent(supportsOp(entry.machineId, "agentSession") ? ["agentSession"] : [], daemonVersion(entry.machineId))) {
         throw new SandboxError("local_agent_upgrade_required", "本機原生代理需要 Rabi Local 0.2.11 以上，請先更新這台電腦。", 501);
@@ -760,8 +797,19 @@ export function createRelayClient({
         },
       });
 
+      // 共用行程可能已經被移交到別的 sandbox：從「現在拿著它的那個」刪。
+      const running = {
+        shared: shared === true,
+        holder: sandboxId,
+        cancel: () => {
+          void invoke({
+            machineId: entry.machineId, op: "agentSessionClose",
+            args: { sessionId: invokeId }, timeoutMs: 5_000,
+          }).catch(() => {});
+        },
+      };
       done.then((r) => {
-        entry.running.delete(invokeId);
+        sandboxes.get(running.holder)?.running.delete(invokeId);
         if (r.ok) {
           const out = r.output || {};
           settle({ code: typeof out.exitCode === "number" ? out.exitCode : null, signal: out.signal ?? null, closedByClient: false });
@@ -771,14 +819,7 @@ export function createRelayClient({
           settle({ code: null, signal: null, closedByClient: false });
         }
       });
-      entry.running.set(invokeId, {
-        cancel: () => {
-          void invoke({
-            machineId: entry.machineId, op: "agentSessionClose",
-            args: { sessionId: invokeId }, timeoutMs: 5_000,
-          }).catch(() => {});
-        },
-      });
+      entry.running.set(invokeId, running);
 
       // 見上面第 2 點。
       let graceTimer = null;

@@ -79,7 +79,7 @@ function scheduleHeartbeat(entry) {
   entry.heartbeatTimer.unref?.();
 }
 
-function finalizeExec(entry, { exitCode, signal, error } = {}) {
+function finalizeExec(entry, { exitCode, signal, error, extra = null, quiet = false } = {}) {
   if (entry.status !== "running") return;
   entry.status = "exited";
   entry.exitCode = exitCode === undefined ? null : exitCode;
@@ -94,7 +94,8 @@ function finalizeExec(entry, { exitCode, signal, error } = {}) {
     exit_code: entry.exitCode,
     signal: entry.signal,
     error: entry.exitError,
-    truncated: entry.ring.truncated
+    truncated: entry.ring.truncated,
+    ...(extra || {})
   };
   pushRing(entry.ring, event);
   fanOut(entry, event);
@@ -102,6 +103,10 @@ function finalizeExec(entry, { exitCode, signal, error } = {}) {
     closeSse(res);
   }
   entry.listeners.clear();
+  // The process is going away (interruptRunningExecs): the command did not
+  // finish, so there is nothing to env-capture and no workspace change to
+  // announce from here.
+  if (quiet) return;
   // Phase 1 env capture: best-effort, async, never blocks the exec
   // result. Lives behind its own try/catch — see env-capture/index.mjs
   // for why this is fire-and-forget.
@@ -243,6 +248,41 @@ export function cancelExec(execId, scope) {
   }
   finalizeExec(entry, { exitCode: null, signal: "SIGTERM", error: "cancelled" });
   return true;
+}
+
+/** The `error` an exec carries when this process stopped under it. */
+export const EXEC_INTERRUPTED_ERROR = "runtime_restarting";
+
+/**
+ * SIGTERM path: end every running exec's stream with a real `exit` event
+ * instead of letting the process exit cut the TCP connection.
+ *
+ * Why: a cut stream is indistinguishable from "the command exited without an
+ * exit frame", and the app's client read that as `exit -1` — the model was
+ * told its command failed. The frame says what actually happened: this
+ * runtime is restarting, the command's OUTPUT after this point is lost, the
+ * command itself may still be running inside the sandbox (docker exec does
+ * not kill it when its client goes away), and the sandbox will be adopted by
+ * the next process, so the call is retryable against the same sandbox id.
+ *
+ * The backend handle is deliberately NOT cancelled: killing the user's
+ * command because WE are being redeployed is exactly what adoption exists to
+ * stop. Returns how many streams were ended.
+ */
+export function interruptRunningExecs() {
+  let n = 0;
+  for (const entry of execs.values()) {
+    if (entry.status !== "running") continue;
+    finalizeExec(entry, {
+      exitCode: null,
+      error: `${EXEC_INTERRUPTED_ERROR}: sandbox-runtime is restarting; this command's output after this point is lost and it may still be running inside the sandbox. The sandbox is kept — retry the command if it is safe to run again.`,
+      extra: { interrupted: true, retryable: true, reason: EXEC_INTERRUPTED_ERROR },
+      quiet: true,
+    });
+    n += 1;
+  }
+  if (n) log("info", "exec.interrupted_for_shutdown", { count: n });
+  return n;
 }
 
 export function listExecs(sandboxId) {

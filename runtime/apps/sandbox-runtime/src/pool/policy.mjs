@@ -32,13 +32,44 @@ const clampNum = (v, min, max) => {
 };
 
 export const ADAPTIVE_DEFAULTS = Object.freeze({ minFreeMemMb: 3072, maxLoadPerCore: 1.5, minDiskFreePct: 10 });
+export const DYNAMIC_CPU_DEFAULTS = Object.freeze({ minCpus: 0.5 });
+
+/**
+ * 每台沙盒的記憶體／CPU／程序數上限。部署預設是環境變數（cube/docker.mjs 的 createDockerClient
+ * 讀同一組、同樣的後備值）；管理後台的「自訂每台資源」開了才換成後台的數字。只影響**新開**的沙盒。
+ * 環境變數是 0 ＝ 部署選擇不設限（docker.mjs 不送那面旗標），這裡照實回報。
+ */
+const envNum = (name, fallback, parse = Number.parseInt) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = parse(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
+export function envResourceDefaults() {
+  return {
+    memoryMb: envNum("SANDBOX_DEFAULT_MEMORY_MB", 2048),
+    cpus: envNum("SANDBOX_DEFAULT_CPUS", 2, (v) => Number.parseFloat(v)),
+    pidsLimit: envNum("SANDBOX_DEFAULT_PIDS_LIMIT", 512),
+    // 0＝不設限。回報的是部署值，不代表 driver 一定執行。
+    storageGb: envNum("SANDBOX_DEFAULT_STORAGE_SIZE_GB", 20),
+    // 0＝不設限。
+    userMaxActive: config.pool.userMaxActive,
+  };
+}
 
 function envPolicy() {
   return {
     idleMinutes: Math.max(1, Math.round((config.pool.idleTimeoutSec || 900) / 60)),
     maxLifetime: { enabled: config.pool.maxLifetimeEnabled === true, hours: Math.max(1, Math.round((config.pool.maxLifetimeSec || 43200) / 3600)) },
     cap: { enabled: false, max: config.pool.totalMax },
-    adaptive: { enabled: false, ...ADAPTIVE_DEFAULTS },
+    adaptive: { enabled: config.pool.adaptiveEnabled === true, ...ADAPTIVE_DEFAULTS },
+    // 依主機負載動態調整每台沙盒的 CPU（pool/cpu-tuner.mjs）。預設關＝每台固定 SANDBOX_DEFAULT_CPUS。
+    dynamicCpu: { enabled: false, minCpus: DYNAMIC_CPU_DEFAULTS.minCpus },
+    resources: { enabled: false, ...pick(envResourceDefaults(), ["memoryMb", "cpus", "pidsLimit"]) },
+    // 每人上限、每台磁碟上限（2026-11-18）。關著＝env 的值。
+    userCap: { enabled: false, max: Math.max(1, config.pool.userMaxActive || 3) },
+    storage: { enabled: false, sizeGb: Math.max(1, envResourceDefaults().storageGb || 20) },
   };
 }
 
@@ -61,6 +92,10 @@ export function setPoolPolicy(input) {
   const ml = input.maxLifetime ?? {};
   const cap = input.cap ?? {};
   const ad = input.adaptive ?? {};
+  const dc = input.dynamicCpu ?? {};
+  const rs = input.resources ?? {};
+  const uc = input.userCap ?? {};
+  const st = input.storage ?? {};
   const next = {
     idleMinutes,
     maxLifetime: { enabled: bool(ml.enabled, base.maxLifetime.enabled), hours: ml.hours === undefined ? base.maxLifetime.hours : clampInt(ml.hours, 1, 24 * 14) },
@@ -71,14 +106,59 @@ export function setPoolPolicy(input) {
       maxLoadPerCore: ad.maxLoadPerCore === undefined ? ADAPTIVE_DEFAULTS.maxLoadPerCore : clampNum(ad.maxLoadPerCore, 0.1, 64),
       minDiskFreePct: ad.minDiskFreePct === undefined ? ADAPTIVE_DEFAULTS.minDiskFreePct : clampNum(ad.minDiskFreePct, 0, 90),
     },
+    dynamicCpu: {
+      enabled: bool(dc.enabled, false),
+      minCpus: dc.minCpus === undefined ? DYNAMIC_CPU_DEFAULTS.minCpus : clampNum(dc.minCpus, 0.1, 64),
+    },
+    // 沒帶 resources 的舊 app ＝ 關著（部署預設），不是「沿用上一次推的」。
+    resources: {
+      enabled: bool(rs.enabled, false),
+      memoryMb: rs.memoryMb === undefined ? base.resources.memoryMb : clampInt(rs.memoryMb, 256, 1024 * 1024),
+      cpus: rs.cpus === undefined ? base.resources.cpus : clampNum(rs.cpus, 0.1, 256),
+      pidsLimit: rs.pidsLimit === undefined ? base.resources.pidsLimit : clampInt(rs.pidsLimit, 64, 1_000_000),
+    },
+    // 沒帶的舊 app＝關著。
+    userCap: { enabled: bool(uc.enabled, false), max: uc.max === undefined ? base.userCap.max : clampInt(uc.max, 1, 1000) },
+    storage: { enabled: bool(st.enabled, false), sizeGb: st.sizeGb === undefined ? base.storage.sizeGb : clampInt(st.sizeGb, 1, 10_000) },
   };
   const bad = next.idleMinutes === null || next.maxLifetime.enabled === null || next.maxLifetime.hours === null
     || next.cap.enabled === null || next.cap.max === null || next.adaptive.enabled === null
-    || next.adaptive.minFreeMemMb === null || next.adaptive.maxLoadPerCore === null || next.adaptive.minDiskFreePct === null;
+    || next.adaptive.minFreeMemMb === null || next.adaptive.maxLoadPerCore === null || next.adaptive.minDiskFreePct === null
+    || next.dynamicCpu.enabled === null || next.dynamicCpu.minCpus === null
+    || next.resources.enabled === null || next.resources.memoryMb === null || next.resources.cpus === null || next.resources.pidsLimit === null
+    || next.userCap.enabled === null || next.userCap.max === null || next.storage.enabled === null || next.storage.sizeGb === null;
   if (bad) return false;
   pushed = next;
   return true;
 }
+
+/**
+ * 新開一台沙盒時用的預設上限：「自訂每台資源」開著＝後台的數字，關著＝呼叫端給的部署預設
+ * （docker.mjs 傳它自己的 defaultCpus／defaultMemoryMb／defaultPidsLimit，測試注入的值也算）。
+ */
+export function resourceDefaults(deployment, policy = getPoolPolicy()) {
+  const r = policy.resources;
+  if (!r?.enabled) return { ...deployment };
+  return { cpus: r.cpus, memoryMb: r.memoryMb, pidsLimit: r.pidsLimit };
+}
+
+/** 每人同時幾台雲端沙盒（0＝不限）。配額檢查與後台面板都讀這一支。 */
+export function effectiveUserMaxActive(policy = getPoolPolicy()) {
+  if (policy.userCap?.enabled) return policy.userCap.max;
+  return config.pool.userMaxActive;
+}
+/** 新開沙盒的磁碟上限（GB，0＝不限）：開著用後台的數字，否則呼叫端給的部署預設。 */
+export function storageSizeGbFor(deploymentGb, policy = getPoolPolicy()) {
+  if (policy.storage?.enabled) return policy.storage.sizeGb;
+  return deploymentGb;
+}
+/**
+ * 這個行程有沒有收過 app 推來的政策。政策只放在記憶體裡（沒有存檔），所以剛開機、app 還沒推之前，
+ * getPoolPolicy() 給的是環境變數的值 —— 那**不是**舊行程實際在用的上限（後台可以把上限調高到
+ * 10000，或打開依主機資源自動調整）。開機認領（pool/manager.mjs adoptOrphanSandboxes）靠這個判斷
+ * 能不能拿全平台上限去收容器：沒收過就不收，只讓新的配置照正常的上限走。
+ */
+export function poolPolicyPushed() { return pushed !== null; }
 
 /** 測試用：回到環境變數的值。 */
 export function resetPoolPolicyForTests() { pushed = null; }

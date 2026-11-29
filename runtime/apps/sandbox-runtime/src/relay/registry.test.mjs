@@ -71,15 +71,75 @@ test("partial results stream to onEvent and reset the idle timer; the final resu
   assert.equal(r.output.exit.code, 0);
 });
 
-test("closing a connection fails every in-flight invocation and marks the machine offline", async () => {
+test("closing a connection fails every in-flight READ at once and marks the machine offline", async () => {
   _resetForTest();
   const { conn } = connect("m4");
-  const p = invoke({ machineId: "m4", op: "exec", args: { command: "x" }, timeoutMs: 5000 });
+  const p = invoke({ machineId: "m4", op: "readFile", args: { path: "x" }, timeoutMs: 5000 });
   closeConnection(conn, "test");
   const r = await p;
   assert.equal(r.ok, false);
   assert.equal(r.output.error.code, "machine_disconnected");
+  assert.equal(r.output.error.retryable, true, "重讀一次沒有副作用，可以重試");
   assert.equal(isMachineOnline("m4"), false);
+});
+
+/**
+ * 2026-11-12 驗收：斷線時正在跑的 exec，daemon 還在跑。結果走獨立的 HTTP 回來 ——
+ * 以前它找不到 pending 被丟掉，而呼叫端早就被告知「斷線、可重試」，於是同一條
+ * `git commit && git push` 跑了兩次。
+ */
+test("斷線時正在跑的 exec：新連線上回來的真結果照樣交給呼叫端（含輸出）", async () => {
+  _resetForTest();
+  const first = connect("m-orphan");
+  const events = [];
+  let settled = false;
+  const p = invoke({ machineId: "m-orphan", op: "exec", args: { command: "git push" }, timeoutMs: 5000, onEvent: (e) => events.push(e) });
+  p.then(() => { settled = true; });
+  const id = first.sent.at(-1).id;
+  // daemon 重連，新連線取代舊的（線上 24h 內 3 次 superseded）。
+  connect("m-orphan");
+  assert.equal(first.conn.closed, true);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(settled, false, "斷線不該立刻說它失敗了 —— daemon 還在跑");
+  assert.equal(resolveInvocation({ machineId: "m-orphan", id, ok: true, partial: true, output: { stream: "stdout", data: "pushed\n" } }), true);
+  assert.equal(resolveInvocation({ machineId: "m-orphan", id, ok: true, output: { exit: { code: 0, signal: null } } }), true);
+  const r = await p;
+  assert.deepEqual(r, { ok: true, output: { exit: { code: 0, signal: null } } });
+  assert.deepEqual(events, [{ stream: "stdout", data: "pushed\n" }]);
+});
+
+test("斷線後結果一直沒回來：outcome_unknown、不可自動重試（不是「斷線、再試一次」）", async () => {
+  _resetForTest();
+  const { conn } = connect("m-lost");
+  const p = invoke({ machineId: "m-lost", op: "exec", args: { command: "npm run migrate" }, timeoutMs: 30 });
+  closeConnection(conn, "stream closed");
+  const r = await p;
+  assert.equal(r.ok, false);
+  assert.equal(r.output.error.code, "outcome_unknown");
+  assert.equal(r.output.error.retryable, false);
+  assert.match(r.output.error.message, /Do NOT run it again/);
+});
+
+test("沒有任何連線時回來的結果也收得到（daemon 還沒重連上）", async () => {
+  _resetForTest();
+  const { conn, sent } = connect("m-gap");
+  const p = invoke({ machineId: "m-gap", op: "writeFile", args: { path: "a" }, timeoutMs: 5000 });
+  const id = sent.at(-1).id;
+  closeConnection(conn, "stream closed");
+  assert.equal(isMachineOnline("m-gap"), false);
+  assert.equal(resolveInvocation({ machineId: "m-gap", id, ok: true, output: { written: 1 } }), true);
+  assert.deepEqual(await p, { ok: true, output: { written: 1 } });
+  // 領走之後就沒有了 —— 重複的結果不會再被認領。
+  assert.equal(resolveInvocation({ machineId: "m-gap", id, ok: true, output: {} }), false);
+});
+
+test("撤銷時一律立刻結算：被撤銷的 daemon 會取消它手上的工作，不會再回結果", async () => {
+  _resetForTest();
+  const { conn } = connect("m-rev");
+  const p = invoke({ machineId: "m-rev", op: "exec", args: { command: "x" }, timeoutMs: 5000 });
+  closeConnection(conn, "revoked", { orphan: false });
+  const r = await p;
+  assert.equal(r.output.error.code, "machine_disconnected");
 });
 
 test("hello records machine info; a newer connection for the same machine supersedes the old one", () => {
