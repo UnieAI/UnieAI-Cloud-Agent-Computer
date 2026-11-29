@@ -24,6 +24,10 @@ import {
 import { createSshClient } from "./ssh.mjs";
 import { onWorkspaceObjectChange } from "../workspace/userStore.mjs";
 import { createRelayClient } from "./relay.mjs";
+import { createK8sAgentSandboxClient } from "./k8s/agent-sandbox.mjs";
+import { resolveK8sConfig } from "./k8s/k8s-config.mjs";
+import { createKubeRestClient, inClusterTransport } from "./k8s/kube-rest.mjs";
+import { resolveSandboxInstance } from "./docker.mjs";
 
 let _backend = null;
 let _sshBackend = null;
@@ -139,6 +143,19 @@ export function getBackend(sandboxId) {
       // 目標機器由 resolveTarget 從機器名冊解析；沒有名冊時退回 SSH_TARGET_* 環境變數。
       _backend = createSshClient({ resolveTarget: config.resolveSshTarget });
       break;
+    case "k8s": {
+      // Kubernetes + agent-sandbox CRD + gVisor. Behind SANDBOX_K8S_ENABLED
+      // (off by default): createK8sAgentSandboxClient refuses without it.
+      const k8s = resolveK8sConfig(process.env);
+      _backend = createK8sAgentSandboxClient({
+        config: k8s,
+        instance: resolveSandboxInstance(),
+        kube: k8s.enabled
+          ? createKubeRestClient({ apiServer: k8s.apiServer, namespace: k8s.namespace, request: inClusterTransport() })
+          : null,
+      });
+      break;
+    }
     case "docker":
     default: {
       const workspaceMountMode = resolveWorkspaceMountMode(process.env);

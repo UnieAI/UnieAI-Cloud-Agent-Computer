@@ -15,6 +15,7 @@ loadEnv();
 import { config, liveWorkspaceMode } from "./config.mjs";
 import { log } from "./shared/log.mjs";
 import { verifyInternalToken, resolveCallerUserId, resolveCallerIsPlatformAdmin, verifySkillUninstallGrant } from "./shared/auth.mjs";
+import { k8sBackendEnabled } from "./cube/k8s/k8s-config.mjs";
 import { assertLegacyIdentity, callerOwnsEntry, isNamespacedRoute, namespaceBody, namespaceRequest, stripResponse } from "./shared/callers.mjs";
 import { SandboxError, toErrorPayload } from "./shared/error.mjs";
 import { getOrCreateRequestId } from "./shared/trace.mjs";
@@ -1844,6 +1845,9 @@ function assertSwitchesValid(pool = config.pool) {
 function assertSandboxModeSafe() {
   const mode = config.mode;
   const ISOLATED = new Set(["docker", "cube"]);
+  // k8s (agent-sandbox + gVisor) counts as isolation only with its feature
+  // flag on; with it off, getBackend() refuses the mode anyway.
+  if (k8sBackendEnabled(process.env)) ISOLATED.add("k8s");
 
   const requireRaw = String(process.env.SANDBOX_REQUIRE_MODE || "").trim();
   if (requireRaw) {
