@@ -25,6 +25,14 @@ test("只管 workspace/ 前綴（個人 bucket、舊共用 bucket、組織、群
   }
 });
 
+test("專案自己的空間（project:<id> → projects/<id>/workspace，2026-10-29）也歸強制器管：tenants.mjs 列得出來，這裡不能把它濾掉", () => {
+  for (const p of ["/buckets/cm-agent-artifacts/projects/p1/workspace/", "/buckets/ws-project-p1/workspace/"]) {
+    assert.equal(isManagedPrefix(p), true, p);
+  }
+  const plan = planReconcile({ tenants: [{ prefix: "/buckets/shared/projects/p1/workspace/", usedBytes: 81 * MB, limitBytes: 80 * MB }], locked: new Set() });
+  assert.deepEqual(plan.add, ["/buckets/shared/projects/p1/workspace/"], "超過上限的專案空間沒有被鎖");
+});
+
 test("計畫：超過 → 加；回到上限以下 → 拿掉；沒變 → 不動（冪等）", () => {
   const tenants = [
     { prefix: P("over"), usedBytes: 51 * MB, limitBytes: 50 * MB },

@@ -338,7 +338,7 @@ function isNetworkClosed(err) {
  * Read-only: `opendir` and `access(W_OK)`. Nothing is written.
  */
 export async function probeTenantTreeAccessible(
-  { mountPoints, tenantNames = [], parents = ["users", "orgs", "groups"], tenantRoots = [], unlistedRoots = [] },
+  { mountPoints, tenantNames = [], parents = ["users", "orgs", "groups", "projects"], tenantRoots = [], unlistedRoots = [] },
   deps = {},
 ) {
   const opendir = deps.opendir ?? ((p) => fsp.opendir(p));

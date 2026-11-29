@@ -213,7 +213,7 @@ async function localListObjectsByPrefix({ bucket, prefix, maxItems = 5000 }) {
         const key = path.relative(root, fullPath).split(path.sep).join("/");
         if (!prefix || key.startsWith(prefix)) {
           const stat = await fs.stat(fullPath).catch(() => null);
-          if (stat) out.push({ key, sizeBytes: stat.size, etag: `local-${stat.size}` });
+          if (stat) out.push({ key, sizeBytes: stat.size, etag: `local-${stat.size}`, lastModifiedMs: stat.mtimeMs });
           if (out.length >= maxItems) return;
         }
       }
@@ -642,7 +642,7 @@ export async function listCommonPrefixes({ at, delimiter = "/" }) {
  * 列舉自己回報的子前綴。沒有第二個地方在組 location。
  *
  * @param {{ at: import("./location.mjs").ObjectLocation, subPrefix?: string, delimiter?: string, maxItems?: number }} params
- * @returns {Promise<{ files: Array<{key: string, sizeBytes: number, etag: string|null}>, prefixes: string[], truncated: boolean }>}
+ * @returns {Promise<{ files: Array<{key: string, sizeBytes: number, etag: string|null, lastModifiedMs?: number}>, prefixes: string[], truncated: boolean }>}
  */
 export async function listLevel({ at, subPrefix = "", delimiter = "/", maxItems = 5000 }) {
   const loc = requireLocation(at, "listLevel");
@@ -670,7 +670,8 @@ export async function listLevel({ at, subPrefix = "", delimiter = "/", maxItems 
       if (cp?.Prefix) prefixes.add(cp.Prefix);
     }
     for (const obj of result.Contents || []) {
-      files.push({ key: obj.Key, sizeBytes: Number(obj.Size || 0), etag: obj.ETag || null });
+      const lastModifiedMs = obj.LastModified ? new Date(obj.LastModified).getTime() : NaN;
+      files.push({ key: obj.Key, sizeBytes: Number(obj.Size || 0), etag: obj.ETag || null, ...(Number.isFinite(lastModifiedMs) ? { lastModifiedMs } : {}) });
       if (files.length >= maxItems) return { files, prefixes: [...prefixes].sort(), truncated: true };
     }
     continuationToken = result.IsTruncated ? result.NextContinuationToken : undefined;

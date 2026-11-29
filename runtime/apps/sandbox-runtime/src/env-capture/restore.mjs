@@ -30,6 +30,7 @@
 import crypto from "node:crypto";
 
 import { log } from "../shared/log.mjs";
+import { parseWebAccess, webAccessEnabled } from "../shared/web-access.mjs";
 
 import { readManifest, MANIFEST_PATH } from "./manifest.mjs";
 
@@ -38,6 +39,14 @@ const RESTORE_LOG_PATH = "/workspace/.unieai/restore.log";
 const PIP_TIMEOUT_MS = 5 * 60_000;   // 5 min — big envs like ML stacks
 const NPM_TIMEOUT_MS = 5 * 60_000;
 const PROBE_TIMEOUT_MS = 10_000;
+// 內網保證：沒有外網時（AGENT_CODE_WEB_ACCESS=false，AI 的上網工具被關閉），連網安裝會一路等到 5 分鐘逾時、批次失敗後還逐一套件重試。
+// 這時改成只用本機快取（pip --no-index、npm --offline）、最多等 30 秒、失敗也不逐一重試；映像裡本來就有的釘版套件照樣算已安裝。
+// ENV_CAPTURE_OFFLINE（true／false）是內部覆寫（測試、除錯用），不放進客戶版 env.example。
+const OFFLINE_TIMEOUT_MS = 30_000;
+const isOffline = () => {
+  const forced = parseWebAccess(process.env.ENV_CAPTURE_OFFLINE); // true／false／1／0；其他值不算答案
+  return forced.warning ? !webAccessEnabled() : (forced.value ?? !webAccessEnabled());
+};
 
 /**
  * Public entry. Called by pool/manager when a brand-new sandbox is
@@ -142,15 +151,20 @@ async function restorePython({ backend, sandboxId, packages }) {
   // names are restricted to [A-Za-z0-9._-] but versions can include
   // `+`, `!`, etc. (PEP 440), and shells don't like those bare.
   const quoted = specs.map(shellQuote).join(" ");
-  const cmd = `pip install --disable-pip-version-check --no-input ${quoted}`;
+  const offline = isOffline();
+  const cmd = `pip install --disable-pip-version-check --no-input${offline ? " --no-index" : ""} ${quoted}`;
   const result = await quickExec({
     backend,
     sandboxId,
     command: cmd,
-    timeoutMs: PIP_TIMEOUT_MS
+    timeoutMs: offline ? OFFLINE_TIMEOUT_MS : PIP_TIMEOUT_MS
   });
   if (result.ok) {
     return { installed: specs.length, failed: 0 };
+  }
+  if (offline) {
+    log("warn", "env_restore.python_offline_failed", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
+    return { installed: 0, failed: specs.length };
   }
   // Batch failed — fall back to per-package so one bad spec doesn't
   // kill the whole restore. This is slow (N round trips) but only
@@ -219,15 +233,20 @@ async function restoreNode({ backend, sandboxId, packages }) {
   if (specs.length === 0) return { installed: 0, failed: 0 };
 
   const quoted = specs.map(shellQuote).join(" ");
-  const cmd = `cd /workspace && npm install --no-fund --no-audit ${quoted}`;
+  const offline = isOffline();
+  const cmd = `cd /workspace && npm install --no-fund --no-audit${offline ? " --offline" : ""} ${quoted}`;
   const result = await quickExec({
     backend,
     sandboxId,
     command: cmd,
-    timeoutMs: NPM_TIMEOUT_MS
+    timeoutMs: offline ? OFFLINE_TIMEOUT_MS : NPM_TIMEOUT_MS
   });
   if (result.ok) {
     return { installed: specs.length, failed: 0 };
+  }
+  if (offline) {
+    log("warn", "env_restore.node_offline_failed", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
+    return { installed: 0, failed: specs.length };
   }
   // Same fallback pattern as python: per-package retry on batch fail.
   log("warn", "env_restore.node_batch_failed_falling_back", {

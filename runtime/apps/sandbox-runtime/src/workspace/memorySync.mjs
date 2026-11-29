@@ -16,7 +16,8 @@
 import { config } from "../config.mjs";
 import { log } from "../shared/log.mjs";
 
-const MEM_PREFIX = ".opencode/memories/";
+// 兩種拼法都認（2026-10-26 寫入改成 `.unieai/agent`；舊的 `.opencode` 仍會從舊工作階段、舊提示詞進來）。
+const MEM_PREFIXES = [".unieai/agent/memories/", ".opencode/memories/"];
 
 /** Map a workspace-relative path to its memory path, or null if not a memory. */
 /** Whether a workspace path is a memory file (its writes are mirrored to copilot-v2). */
@@ -26,9 +27,15 @@ export function isMemoryPath(relPath) {
 
 function memPathOf(relPath) {
   if (!relPath || typeof relPath !== "string") return null;
-  if (!relPath.startsWith(MEM_PREFIX)) return null;
-  const p = relPath.slice(MEM_PREFIX.length).replace(/^\/+/, "");
+  const prefix = MEM_PREFIXES.find((x) => relPath.startsWith(x));
+  if (!prefix) return null;
+  const p = relPath.slice(prefix.length).replace(/^\/+/, "");
   return p || null;
+}
+
+/** The owners whose memory writes are reported with their scope (personal → no owner field). */
+export function isSharedMemoryOwner(owner) {
+  return typeof owner === "string" && /^(group|org|project):./.test(owner);
 }
 
 /**
@@ -44,9 +51,12 @@ export function notifyMemoryChange(userId, relPath, op, content, owner) {
     if (!url) return;
 
     const payload = { userId, path: memPath, op };
-    // In a shared 專案 (group) workspace, tell copilot-v2 the owning group so it
-    // can auto-share the agent-written memory to that group (team-shared memory).
-    if (typeof owner === "string" && owner.startsWith("group:")) payload.owner = owner;
+    // In a shared workspace, tell copilot-v2 which one so it can auto-share the
+    // agent-written memory to that scope (team-shared memory). Every shared kind
+    // the app knows — group, org, project (copilot-v2
+    // lib/agent-next/memory-share-target.ts decides the scope); it used to
+    // forward only `group:`, so an org or project write arrived as personal.
+    if (isSharedMemoryOwner(owner)) payload.owner = owner;
     if (op === "upsert" && content != null) {
       payload.content = Buffer.isBuffer(content)
         ? content.toString("utf8")

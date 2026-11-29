@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 
 import { config } from "../config.mjs";
 import { log } from "./log.mjs";
+import { skillInstallSlugOf } from "../workspace/skill-install-path.mjs";
 
 /**
  * Constant-time string compare. `a !== b` exits at the first differing byte,
@@ -134,7 +135,31 @@ export function verifyInternalToken(req, { expectedSessionId = null } = {}) {
 // caller path demonstrably sends the JWT — watch the auth.unsigned_identity
 // log line for stragglers).
 const IDENTITY_SECRET = String(process.env.SANDBOX_IDENTITY_SECRET || "").trim();
-const REQUIRE_SIGNED_IDENTITY = /^(1|true)$/i.test(String(process.env.SANDBOX_REQUIRE_SIGNED_IDENTITY || ""));
+const REQUIRE_SIGNED_IDENTITY = parseRequireSignedIdentity(process.env.SANDBOX_REQUIRE_SIGNED_IDENTITY);
+
+/**
+ * SANDBOX_REQUIRE_SIGNED_IDENTITY 是一個明確的開關（CNS 19086 R-14，2026-11-15）：
+ *   · 沒設        → true（預設就要簽章；明文 x-sandbox-user-id 不再被信任）
+ *   · true / 1    → true
+ *   · false / 0   → false（只為了過渡；要寫出來才會關）
+ *   · 其他任何值  → true，並記一行 warn —— 打錯字不能變成「不檢查」。
+ * 只在設了 SANDBOX_IDENTITY_SECRET 時才有作用：沒有 secret 就沒有東西能驗。
+ */
+export function parseRequireSignedIdentity(raw) {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "") return true;
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  try {
+    log("warn", "auth.require_signed_identity_unrecognized", {
+      value: v.slice(0, 32),
+      hint: "SANDBOX_REQUIRE_SIGNED_IDENTITY 只認 true／false；看不懂的值一律當 true（要簽章）。",
+    });
+  } catch {
+    // 記不到也照樣 fail closed
+  }
+  return true;
+}
 
 /**
  * Resolve the user the caller is acting ON BEHALF OF, for cross-tenant
@@ -263,6 +288,77 @@ export function resolveCallerIsPlatformAdmin(req) {
   }
   const header = req?.headers?.["x-sandbox-admin"];
   return typeof header === "string" && /^(1|true)$/i.test(header.trim());
+}
+
+/**
+ * 技能解除安裝的刪除授權 —— 讓 `.unieai/skills/<slug>` 這一個資料夾（而且只有它）跳過
+ * `.unieai/` 的整棵刪除保護。
+ *
+ * 授權是 app 用 SANDBOX_IDENTITY_SECRET 簽的短命 JWT（`scope:"skill-uninstall"`，標頭
+ * `x-sandbox-skill-uninstall`），綁四件事，缺一不放行：
+ *   · user_id  ＝ 這個請求解出來的使用者（只能刪自己的工作區）
+ *   · slug     ＝ 路徑上的 slug（不能拿去刪別的技能）
+ *   · owner    ＝ 這個請求的 x-workspace-owner（個人／共用工作區不能混用）
+ *   · 路徑正好是 `.unieai/skills/<單一合法 slug>`（容器、更深的路徑、別的 .unieai 都不行）
+ *
+ * 引擎、DSH、agent 沒有這個祕密，簽不出來；明文標頭（`1`、`true`）一律不算。沒設
+ * SANDBOX_IDENTITY_SECRET 的部署沒有退路 —— 保護照舊，孤兒腳本留著，也不放寬。
+ */
+export function verifySkillUninstallGrant(req, { userId, relPath, owner = "" }) {
+  if (!IDENTITY_SECRET) return false;
+  const raw = req?.headers?.["x-sandbox-skill-uninstall"];
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  const slug = skillInstallSlugOf(relPath);
+  if (!slug || !userId) return false;
+  try {
+    const p = verifyHs256Jwt(raw.trim(), IDENTITY_SECRET);
+    if (p.aud && p.aud !== "sandbox-runtime") return false;
+    if (p.scope !== "skill-uninstall") return false;
+    if (!Number.isFinite(p.exp)) return false; // 沒有期限的授權不收（verifyHs256Jwt 只擋「有期限且過了」）
+    if (String(p.user_id || "") !== String(userId)) return false;
+    if (String(p.slug || "") !== slug) return false;
+    if (String(p.owner || "") !== String(owner || "")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 這個請求說的工作區（`x-workspace-owner`）跟 app 簽給它的是不是同一個（2026-11-13，沙盒關著也能看版本歷史）。
+ *
+ * `/v1/users/:userId/*` 的通用守門只比「使用者是不是他」。共用工作區（group:/org:/project:）的名字是放在
+ * 一個明文 header 裡的 —— 任何拿得到 internal token 的呼叫端都能寫別人的群組。檔案路由一直靠 app 先授權；
+ * 讀**別人的版本歷史**的代價太高，所以這一條要多驗一道：app 簽的 x-sandbox-user-jwt 裡有 `owner`
+ * （lib/agent-next/sandbox-identity.ts 只替共用工作區放），兩邊要一致。
+ *
+ * 回 `{ ok, reason }`：
+ *   · 沒設 SANDBOX_IDENTITY_SECRET → ok（驗不了；跟其他路由同一個信任等級）
+ *   · 共用工作區：一定要有驗得過的 JWT，而且 owner 一樣
+ *   · 個人工作區：驗得過的 JWT 帶了 owner（＝ app 說這是共用的）→ 不一致
+ */
+export function verifyWorkspaceOwnerClaim(req, { owner = "", shared = false } = {}) {
+  if (!IDENTITY_SECRET) return { ok: true, reason: "no_secret" };
+  const raw = req?.headers?.["x-sandbox-user-jwt"];
+  let claim = null;
+  let verified = false;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const p = verifyHs256Jwt(raw.trim(), IDENTITY_SECRET);
+      if (!p.aud || p.aud === "sandbox-runtime") {
+        verified = true;
+        claim = typeof p.owner === "string" && p.owner ? p.owner : null;
+      }
+    } catch {
+      verified = false;
+    }
+  }
+  if (shared) {
+    if (!verified) return { ok: false, reason: "signed_owner_required" };
+    return claim === owner ? { ok: true, reason: "match" } : { ok: false, reason: "owner_mismatch" };
+  }
+  if (verified && claim) return { ok: false, reason: "owner_mismatch" };
+  return { ok: true, reason: verified ? "match" : "unsigned_personal" };
 }
 
 /**

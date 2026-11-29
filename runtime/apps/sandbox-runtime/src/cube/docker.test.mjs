@@ -12,6 +12,8 @@ import assert from "node:assert/strict";
 import {
   buildContainerEnv,
   buildDockerRunArgs,
+  explainImageMissing,
+  resolvePullPolicy,
   createDockerClient,
   parseWorkspaceMountPath,
   storageQuotaSupported,
@@ -77,6 +79,51 @@ test("buildDockerRunArgs: sets --shm-size 512m for chromium (Phase 5v)", () => {
   });
   assert.ok(args.includes("--shm-size"));
   assert.equal(args[args.indexOf("--shm-size") + 1], "512m");
+});
+
+// ---- 內網保證：AGENT_CODE_WEB_ACCESS 一個開關推導 docker 的 --pull ----
+const withEnv = (patch, fn) => {
+  const keys = ["AGENT_CODE_WEB_ACCESS", "SANDBOX_DOCKER_PULL"];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  Object.assign(process.env, patch);
+  try { return fn(); } finally { for (const k of keys) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; } }
+};
+const pullOf = (args) => (args.includes("--pull") ? args[args.indexOf("--pull") + 1] : null);
+
+test("--pull：同一組輸入只差 AGENT_CODE_WEB_ACCESS —— false/0 → never；true/1/沒設 → 不帶（完整版行為不變）", () => {
+  const argsFor = (patch) => withEnv(patch, () => buildDockerRunArgs({ image: "x", env: {} }));
+  assert.equal(pullOf(argsFor({})), null, "沒設＝有外網＝不帶 --pull（完整版不變）");
+  assert.equal(pullOf(argsFor({ AGENT_CODE_WEB_ACCESS: "true" })), null);
+  assert.equal(pullOf(argsFor({ AGENT_CODE_WEB_ACCESS: "1" })), null);
+  assert.equal(pullOf(argsFor({ AGENT_CODE_WEB_ACCESS: "false" })), "never");
+  assert.equal(pullOf(argsFor({ AGENT_CODE_WEB_ACCESS: "0" })), "never");
+  assert.equal(pullOf(argsFor({ AGENT_CODE_WEB_ACCESS: "banana" })), "never", "認不得的值當 false");
+  const args = argsFor({ AGENT_CODE_WEB_ACCESS: "false" });
+  assert.ok(args.indexOf("--pull") < args.indexOf("x"), "--pull 要在映像名稱之前");
+});
+
+test("--pull：內部覆寫 SANDBOX_DOCKER_PULL 優先；不認得的值不傳給 docker", () => {
+  assert.equal(withEnv({ SANDBOX_DOCKER_PULL: "never" }, () => resolvePullPolicy()), "never");
+  assert.equal(withEnv({ AGENT_CODE_WEB_ACCESS: "false", SANDBOX_DOCKER_PULL: "missing" }, () => resolvePullPolicy()), "missing");
+  assert.equal(withEnv({ SANDBOX_DOCKER_PULL: "bogus" }, () => resolvePullPolicy()), null);
+});
+
+test("映像不見且不准拉 → sandbox.image_missing，訊息說明原因與處理；准拉或別的錯誤 → 原樣（不吞）", () => {
+  const missing = new SandboxError("docker_cli_failed", "docker run -d … exited 125: Unable to find image 'cm-agent-sandbox:weed-mount' locally", 500, { stderr: "Unable to find image 'cm-agent-sandbox:weed-mount' locally" });
+  const mapped = withEnv({ AGENT_CODE_WEB_ACCESS: "false" }, () => explainImageMissing(missing, { image: "cm-agent-sandbox:weed-mount" }));
+  assert.equal(mapped.code, "image_missing");
+  assert.equal(mapped.status, 503);
+  assert.match(mapped.message, /cm-agent-sandbox:weed-mount/);
+  assert.match(mapped.message, /web access is turned off \(AGENT_CODE_WEB_ACCESS=false\)/);
+  assert.match(mapped.message, /load\.sh|docker load/);
+  assert.match(mapped.message, /AGENT_CODE_WEB_ACCESS=true/);
+  assert.equal(withEnv({ AGENT_CODE_WEB_ACCESS: "true" }, () => explainImageMissing(missing, { image: "x" })), null, "有外網：讓 docker 自己去拉，錯誤原樣");
+  assert.equal(withEnv({}, () => explainImageMissing(missing, { image: "x" })), null);
+  const other = new SandboxError("docker_cli_failed", "exited 125: invalid reference format", 500, { stderr: "invalid reference format" });
+  assert.equal(withEnv({ AGENT_CODE_WEB_ACCESS: "false" }, () => explainImageMissing(other, { image: "x" })), null, "別的 docker 錯誤不改寫");
+  const forced = withEnv({ SANDBOX_DOCKER_PULL: "never" }, () => explainImageMissing(missing, { image: "x" }));
+  assert.match(forced.message, /SANDBOX_DOCKER_PULL=never/);
 });
 
 test("buildDockerRunArgs: appends image last", () => {
@@ -1044,6 +1091,10 @@ test("createDockerClient: 預設就送 --ulimit fsize —— 「宣告了沒人�
 // 讀不到，而且什麼都不會紅：宣告了卻沒有人消費，這個 repo 抓到過四次。
 
 import { DEFAULT_WORKSPACE_GID } from "./workspace-group.mjs";
+
+// 這支測的是 in-guest 掛載路徑（entrypoint 自己 weed-mount、容器要帶 FUSE 旗標）。程式碼預設已改成
+// host-premounted（ISS-0432 B2-7），所以這裡明講 in-guest，不靠預設值。
+process.env.SANDBOX_WORKSPACE_MOUNT = "in-guest";
 
 test("buildDockerRunArgs: groupAdd emits one --group-add per gid", () => {
   const args = buildDockerRunArgs({ image: "img", groupAdd: [2468] });
