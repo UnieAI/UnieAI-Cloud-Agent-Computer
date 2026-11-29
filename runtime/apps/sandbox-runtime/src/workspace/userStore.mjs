@@ -56,6 +56,7 @@ import { PreconditionFailedError, putObject, getObject, headObject, deleteObject
 
 import { tenantRoot, tenantObjectLocation, tenantWorkspaceLocation } from "./tenant-store.mjs";
 import { log } from "../shared/log.mjs";
+import { skillInstallSlugOf } from "./skill-install-path.mjs";
 
 const MANIFEST_VERSION = 1;
 
@@ -64,6 +65,7 @@ const MANIFEST_VERSION = 1;
  *   · a bare userId (legacy / personal)          → users/<id>/workspace
  *   · "user:<id>"  (explicit personal)           → users/<id>/workspace
  *   · "group:<gid>" (enterprise shared project)  → groups/<gid>/workspace
+ *   · "project:<pid>" (a project's own space)    → projects/<pid>/workspace
  *
  * The colon form is ONLY ever produced by the trusted app (x-workspace-owner,
  * validated server-side); a bare path-userId (a UUID, no colon) keeps the exact
@@ -80,14 +82,15 @@ const MANIFEST_VERSION = 1;
  */
 
 /**
- * The owner's tier: "group" (專案) | "org" (企業) | "user" (personal). Both
- * "group" and "org" are SHARED spaces; only "user" is personal (used to decide
+ * The owner's tier: "group" | "project" (專案) | "org" (企業) | "user" (personal).
+ * "group", "project" and "org" are SHARED spaces; only "user" is personal (used to decide
  * whether per-user memory reverse-sync should fire).
  */
 export function ownerKind(owner) {
   const s = String(owner || "");
   if (s.startsWith("group:")) return "group";
   if (s.startsWith("org:")) return "org";
+  if (s.startsWith("project:")) return "project";
   return "user";
 }
 
@@ -323,7 +326,7 @@ export function isProtectedRelPath(relPath) {
 }
 
 // System folders that hold the agent's own machinery, NOT user content:
-//   .opencode/  — skills (.opencode/skills/<name>/) + memories (.opencode/memories/)
+//   .unieai/agent/ (old spelling .opencode/) — skills (…/skills/<name>/) + memories (…/memories/)
 //   .unieai/    — captured env / restore logs (regenerated, never user-authored)
 // A "clean up the workspace" instruction must NOT let the agent (or a stray panel
 // action) wipe these as a UNIT and take the user's whole skill/memory library +
@@ -341,13 +344,25 @@ export function isProtectedRelPath(relPath) {
 // see is a path its `rm -rf` cannot reach — but it still covers the app's own
 // file API and the agent's remove tool, which address it by relPath. `.unieai/`
 // is genuinely inside the mount and this is its only protection.
-const SYSTEM_DIR_ROOTS = new Set([".opencode", ".opencode/skills", ".opencode/memories", ".unieai"]);
+//
+// 2026-10-26：寫入改用新拼法 `.unieai/agent/…`。它住在 `.unieai/` 底下，而 `.unieai/`
+// 整棵都擋刪除 —— 不另外放行的話，刪一個技能（skill-s3 的 deleteSkillFromS3 早就用新拼法）
+// 會被當成刪系統資料夾拒絕。所以 `.unieai/agent` 跟 `.opencode` 一樣：容器資料夾擋、
+// 單一個技能／記憶放行。
+const SYSTEM_DIR_ROOTS = new Set([
+  ".opencode", ".opencode/skills", ".opencode/memories",
+  ".unieai", ".unieai/agent", ".unieai/agent/skills", ".unieai/agent/memories",
+]);
 
 /** True when relPath is a SYSTEM container dir that must not be deleted wholesale. */
-export function isSystemDeleteProtected(relPath) {
+export function isSystemDeleteProtected(relPath, { skillUninstallGranted = false } = {}) {
   const rel = String(relPath || "").replace(/^\/+/, "").replace(/\/+$/, "");
   if (!rel) return false;
+  // 技能解除安裝：app 簽的授權（shared/auth.mjs 的 verifySkillUninstallGrant）只放行
+  // `.unieai/skills/<單一合法 slug>` 這一個資料夾；其餘的 `.unieai/` 照擋。
+  if (skillUninstallGranted && skillInstallSlugOf(rel)) return false;
   if (SYSTEM_DIR_ROOTS.has(rel)) return true;            // the container dir itself
+  if (rel.startsWith(`${AGENT_DIR}/skills/`) || rel.startsWith(`${AGENT_DIR}/memories/`)) return false; // one named leaf
   if (rel === ".unieai" || rel.startsWith(".unieai/")) return true; // whole system subtree
   return false;
 }
@@ -722,7 +737,10 @@ export async function listWorkspaceManifest(owner) {
       dirRels.push(rel.replace(/\/+$/, ""));
       continue;
     }
-    entries[rel] = { size: Number(o?.sizeBytes || 0), mtimeMs: 0 };
+    // `mtimeMs` 刻意留 0（引擎用 size＋mtimeMs 算版本，見 statWorkspacePath）；
+    // 真正的最後修改時間放在 `modifiedMs`，只給「最近修改」排序用。
+    const modifiedMs = Number(o?.lastModifiedMs);
+    entries[rel] = { size: Number(o?.sizeBytes || 0), mtimeMs: 0, ...(Number.isFinite(modifiedMs) && modifiedMs > 0 ? { modifiedMs } : {}) };
   }
   // 走樹時看到的子前綴 = 資料夾，**包含沒有任何檔案的空資料夾**。扁平列舉只能
   // 靠 SeaweedFS 的 trailing-slash 標記推出它們；delimiter 列舉直接就有。

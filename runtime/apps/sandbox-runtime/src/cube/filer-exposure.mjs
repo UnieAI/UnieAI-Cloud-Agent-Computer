@@ -14,7 +14,7 @@
  * `weed mount` cannot use it — it speaks the filer's gRPC, which has none.
  *
  * WHY THIS FILE IS A GUARD AND NOT A FIX. It fixes nothing. The route exists
- * because `SANDBOX_WORKSPACE_MOUNT` defaults to `in-guest`, where the guest
+ * when `SANDBOX_WORKSPACE_MOUNT=in-guest` (the code default until 26.11.3.1), where the guest
  * mounts `/workspace` itself and therefore MUST reach the filer. Removing the
  * route means host-side mounting (docs/ops/host-workspace-mount.md) and a
  * sandbox network that excludes the filer. Both are per-HOST work.
@@ -276,10 +276,18 @@ async function runProbe({ network, image, filerAddress, timeoutMs = 15000 }, run
     if (code === 125 && stderr) {
       return { reachable: null, detail: `the probe container could not start: ${firstLine(stderr)}` };
     }
-    // 127 (nothing to ask with), a signal, any other docker exit — none of
-    // these is evidence about the filer, and none is docker's own stderr
-    // about a container that never ran, so none gets a detail either.
-    return { reachable: null, detail: null };
+    // 127 (nothing to ask with) is a fixed property of the image — the same
+    // answer every time — so it stays a detail-less (remembered) unknown, and
+    // its stderr is the IMAGE's, never shown.
+    if (code === 127) return { reachable: null, detail: null };
+    // A signal (OOM kill 137, code null), an empty-stderr 125, any other exit:
+    // the probe RAN and was cut short. That is transient, not an answer about
+    // the filer, so it carries a detail — the manager's probeCouldNotRun keys
+    // on it and refuses to cache it or let it overwrite a definite answer.
+    // 2026-11-12 驗收：以前這裡回 detail:null，主機記憶體吃緊時探測容器被 OOM 殺掉，
+    // 那個「不知道」被當成答案記 15 分鐘（還蓋掉原本確定的答案），期間所有雲端沙盒 503 —— 跟 2026-10-20 同一種停機。
+    // Only the exit code is shown (no stderr), so nothing from the image leaks.
+    return { reachable: null, detail: `the probe exited without an answer (code ${code ?? "signal"})` };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err ?? "");
     return { reachable: null, detail: message ? `the probe could not run: ${firstLine(message)}` : null };

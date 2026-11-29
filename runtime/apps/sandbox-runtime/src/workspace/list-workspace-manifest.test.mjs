@@ -130,3 +130,14 @@ test("走不完的時候要說出來，不要安靜截斷", async () => {
   const full = await walkForTests(OWNER3, { maxFiles: 5000 });
   assert.equal(full.truncated, false, "走得完就不該說截斷");
 });
+
+/** 「最近修改」排序讀 `modifiedMs`；`mtimeMs` 在 live 模式刻意是 0（引擎用它算版本）。 */
+test("files carry their real last-modified time as modifiedMs; mtimeMs stays 0", async () => {
+  const before = Date.now() - 5_000;
+  await putObject({ at: rawKey(`${PREFIX}/slides/deck-a/deck.json`), body: Buffer.from("{}") });
+  const m = await listWorkspaceManifest(OWNER);
+  const e = m.entries["slides/deck-a/deck.json"];
+  assert.equal(e.mtimeMs, 0, "version input unchanged");
+  assert.equal(typeof e.modifiedMs, "number");
+  assert.ok(e.modifiedMs >= before, `modifiedMs ${e.modifiedMs} is a real recent time`);
+});

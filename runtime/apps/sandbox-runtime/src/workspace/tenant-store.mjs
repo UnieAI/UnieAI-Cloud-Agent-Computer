@@ -58,8 +58,12 @@ export const TENANT_BUCKET_PREFIX = "ws";
  */
 const BUCKET_NAME_OK = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
 
-/** The owner kinds the app can present. `user` is personal; the others shared. */
-const KINDS = new Set(["user", "group", "org"]);
+/**
+ * The owner kinds the app can present. `user` is personal; the others shared.
+ * `project` (2026-10-29) is a project's own space: the app checks membership
+ * before it sends one, exactly as it does for `group`.
+ */
+const KINDS = new Set(["user", "group", "org", "project"]);
 
 /**
  * Parse `x-workspace-owner` into `{kind, id}`.
@@ -136,6 +140,7 @@ export function legacyPrefix(owner) {
   const { kind, id } = parseOwner(owner);
   if (kind === "group" && id) return `groups/${id}/workspace`;
   if (kind === "org" && id) return `orgs/${id}/workspace`;
+  if (kind === "project" && id) return `projects/${id}/workspace`;
   return `users/${id}/workspace`;
 }
 

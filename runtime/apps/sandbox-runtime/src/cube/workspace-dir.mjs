@@ -95,6 +95,26 @@ export function tenantRootFenced({ uid, gid, mode, traversable, workspaceGid = n
   return null;
 }
 
+/**
+ * Is a tenant PARENT (`users/`, `orgs/`, `groups/`, `projects/`) fenced? Same as its siblings were set up by hand:
+ * owned by root, nothing for "other", group root or the workspace group. Unlike a tenant root, this process IS
+ * expected to traverse it — it has to, to reach (and fence) the tenant roots below. Applying the tenant-root rule
+ * here ("this process cannot get in") refused every project sandbox on 2026-10-29: `projects/` was root:ava-ws
+ * 0770 like `users/`, this process is in that group, so "still reachable after the fence" fired every time.
+ */
+export function tenantParentFenced({ uid, gid, mode, workspaceGid = null } = {}) {
+  if (uid !== 0) return false;
+  if ((Number(mode) & 0o007) !== 0) return false;
+  return gid === 0 || (workspaceGid != null && gid === workspaceGid);
+}
+
+/** Fence a tenant parent the way its siblings are: root-owned, the workspace group kept, 0770. */
+export function tenantParentFencePlan({ hostPath, image, workspaceGid = null }) {
+  if (!hostPath || !image) throw new Error("tenantParentFencePlan: hostPath and image are required");
+  const gid = Number.isInteger(workspaceGid) && workspaceGid > 0 ? workspaceGid : 0;
+  return rootOneShot({ hostPath, image, target: "/b", script: `chown 0:${gid} /b && chmod 0770 /b` });
+}
+
 /** `docker run` a fixed root script against ONE bound path, with no network. */
 function rootOneShot({ hostPath, image, target, script }) {
   return {

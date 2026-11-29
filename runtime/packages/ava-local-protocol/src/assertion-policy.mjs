@@ -79,7 +79,7 @@ export function inspectAssertion(authData, clientData, appOrigin) {
  */
 export function judgeEvidence(evidence, policy = {}) {
   if (evidence.crossOrigin) {
-    return { ok: false, reason: "approval_cross_origin", message: "這張簽章是在跨來源的 iframe 裡簽的；Ava 沒有任何流程這樣做，所以不收。" };
+    return { ok: false, reason: "approval_cross_origin", message: "這張簽章是在跨來源的 iframe 裡簽的；Rabi 沒有任何流程這樣做，所以不收。" };
   }
 
   const mustMatchOrigin = policy.strict === true || policy.enforceOrigin === true;
@@ -87,7 +87,7 @@ export function judgeEvidence(evidence, policy = {}) {
     const app = appParts(policy.appOrigin);
     if (!app) {
       // 要比卻沒有東西可比：判斷不出來就拒絕，不是放行。
-      return { ok: false, reason: "approval_origin_unknown", message: `這台電腦不知道它配對的 Ava 網址，所以無法確認簽章來自哪裡。${STRICT_OFF}` };
+      return { ok: false, reason: "approval_origin_unknown", message: `這台電腦不知道它配對的 Rabi 網址，所以無法確認簽章來自哪裡。${STRICT_OFF}` };
     }
     if (evidence.originMatches === false) {
       return {

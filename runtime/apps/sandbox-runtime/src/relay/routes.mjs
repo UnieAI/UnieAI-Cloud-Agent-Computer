@@ -35,6 +35,7 @@ import {
   invoke,
 } from "./registry.mjs";
 import { GIT_READS, gitReadCommand } from "./git-read.mjs";
+import { selfCheckEchoCommand } from "./self-check-echo.mjs";
 import { redactedWriteRefusal } from "../../../../packages/ava-local-protocol/src/redaction.mjs";
 import { parsePluginManagementCall, READ_ONLY_PLUGIN_ACTIONS } from "../../../../packages/ava-local-protocol/src/plugin-management.mjs";
 
@@ -138,7 +139,9 @@ export async function handleRelayHello(req, res, ctx = {}) {
   setMachineInfo(conn, machine, ops);
   const reply = { ok: true, connId: conn.id };
   // 終端機對帳。daemon 報「我手上還有這些終端機」（id ＝ terminalOpen 那個 invoke 的 id），伺服器答
-  // 「哪些我不認得」＝不在這條連線 pending 表裡的。連線一斷所有 pending 都已結算，所以 sandbox-runtime
+  // 「哪些我不認得」＝不在這條連線 pending 表裡的。連線一斷，舊連線的 pending 不會搬到新連線（會改東西的
+  // 那些在 registry 的 `orphans` 等 daemon 的真結果，2026-11-12 驗收 —— daemon 收掉終端機時回的結果
+  // 就由那裡交給呼叫端），所以 sandbox-runtime
   // 重啟、daemon 重連之後，舊的終端機網頁不可能再接回；daemon 據此收掉那些孤兒。
   // 沒帶、或不是陣列 → 完全不回這個欄位（舊 daemon 不受影響；新 daemon 看不到欄位就什麼都不關）。
   if (Array.isArray(body?.terminals)) {
@@ -329,6 +332,29 @@ export async function handleRelayInvoke(req, res, ctx = {}) {
     return json(res, 200, {
       ok: r.ok && (exit.code === 0 || exit.code === undefined),
       output: { stdout: out.stdout, stderr: out.stderr, exitCode: exit.code ?? null, ...(r.ok ? {} : { error: r.output?.error }) },
+    }, ctx.requestId);
+  }
+
+  // 平台自我檢驗（self-check-echo.mjs）：同 gitRead，收意圖、伺服器組指令，呼叫端的 command 一律忽略。
+  if (op === "selfCheckEcho") {
+    const args = body?.args && typeof body.args === "object" ? body.args : {};
+    const command = selfCheckEchoCommand(args.runId);
+    if (!command) throw new SandboxError("bad_request", "selfCheckEcho needs a runId (lowercase hex and dashes)", 400);
+    const out = { stdout: "", stderr: "" };
+    const r = await invoke({
+      machineId: ctx.params?.machineId,
+      op: "exec",
+      args: { kind: "bash", command, env: {}, stdin: null, sandbox: false },
+      timeoutMs: Math.min(Number(body?.timeoutMs) || 15_000, 30_000),
+      onEvent: (ev) => {
+        if (ev?.stream === "stdout") out.stdout += String(ev.data ?? "");
+        else if (ev?.stream === "stderr") out.stderr += String(ev.data ?? "");
+      },
+    });
+    const exit = r.output?.exit || {};
+    return json(res, 200, {
+      ok: r.ok && (exit.code === 0 || exit.code === undefined),
+      output: { stdout: out.stdout.slice(0, 4096), stderr: out.stderr.slice(0, 4096), exitCode: exit.code ?? null, ...(r.ok ? {} : { error: r.output?.error }) },
     }, ctx.requestId);
   }
 

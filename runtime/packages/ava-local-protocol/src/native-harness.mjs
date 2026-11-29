@@ -3,7 +3,7 @@ export const HARNESS_READ_ACTIONS = Object.freeze(["status", "read", "models"]);
 export function parseHarnessCall(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("native_harness_bad_request");
   const fields = { status: [], read: ["sessionId", "provider", "cwd"], models: ["sessionId", "provider", "cwd"],
-    configure: ["sessionId", "provider", "cwd", "model"],
+    configure: ["sessionId", "provider", "cwd", "model", "effort"],
     send: ["sessionId", "provider", "cwd", "requestId", "text", "rabi"],
     stop: ["sessionId", "provider", "cwd"], approve: ["sessionId", "provider", "cwd", "approvalId", "decision"],
     reconcile: ["sessionId", "provider", "cwd"] };
@@ -15,8 +15,14 @@ export function parseHarnessCall(value) {
   if (value.action === "send" && (!/^[A-Za-z0-9_-]{1,128}$/.test(value.requestId) || typeof value.text !== "string" ||
       !value.text.trim() || value.text.length > 64000 || typeof value.rabi !== "boolean")) throw new Error("native_harness_bad_prompt");
   if (value.action === "approve" && (typeof value.approvalId !== "string" || value.approvalId.length > 200 || !["accept", "decline"].includes(value.decision))) throw new Error("native_harness_bad_approval");
-  if (value.action === "configure" && value.model !== null &&
+  // configure 改模型、改思考深度（effort，2026-10-26），或兩個一起；至少要有一個。
+  if (value.action === "configure") {
+    const hasModel = Object.hasOwn(value, "model"), hasEffort = Object.hasOwn(value, "effort");
+    if (!hasModel && !hasEffort) throw new Error("native_harness_bad_model");
+    if (hasModel && value.model !== null &&
       (typeof value.model !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/()[\]-]{0,199}$/.test(value.model))) throw new Error("native_harness_bad_model");
+    if (hasEffort && value.effort !== null && (typeof value.effort !== "string" || !/^[a-z]{2,12}$/.test(value.effort))) throw new Error("native_harness_bad_effort");
+  }
   return { ...value };
 }
 export function harnessApprovalArgs(call) { return { server: "ava-native-harness", tool: call.action, arguments: call }; }

@@ -9,7 +9,8 @@ test("read-only allow-list: reads pass, writes and unknown words fail", () => {
   assert.equal(isReadOnlyCommand("echo hi > out.txt"), false);
   assert.equal(isReadOnlyCommand("npm test"), false);
   assert.equal(isReadOnlyCommand("sed -i s/a/b/ f"), false);
-  assert.equal(isReadOnlyCommand("sed s/a/b/ f"), true);
+  // sed 一律要核准（e 指令會執行任意命令）。
+  assert.equal(isReadOnlyCommand("sed s/a/b/ f"), false);
   assert.equal(isReadOnlyCommand(""), false);
 });
 

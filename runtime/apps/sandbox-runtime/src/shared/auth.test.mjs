@@ -113,7 +113,7 @@ function mintIdentity(secret, claims) {
 //
 // 這幾條測試釘的就是「它真的會發」以及「它不會吵到沒有人要看」。
 test("設了 secret 而呼叫端只帶明文 header → 發一則 auth.unsigned_identity", async () => {
-  const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "" })
+  const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "false" })
   const lines = captureLog(() => {
     mod.resolveCallerUserId({ method: "POST", url: "/v1/sandboxes/abc/exec", headers: { "x-sandbox-user-id": "u1" } })
   })
@@ -125,7 +125,7 @@ test("設了 secret 而呼叫端只帶明文 header → 發一則 auth.unsigned_
 test("同一條路徑只吵一次，而且路徑裡的 id 會折疊", async () => {
   // 這坐在每一個受保護請求的路徑上。這則訊息的價值是「有哪些路徑」，
   // 不是「有幾次」—— 每次都印會把它自己埋掉。
-  const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "" })
+  const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "false" })
   const lines = captureLog(() => {
     for (const id of ["sandbox-aaaaaaaaaaaaaaaaaa", "sandbox-bbbbbbbbbbbbbbbbbb", "sandbox-cccccccccccccccccc"]) {
       mod.resolveCallerUserId({ method: "POST", url: `/v1/sandboxes/${id}/exec`, headers: { "x-sandbox-user-id": "u1" } })
@@ -143,7 +143,7 @@ test("沒設 secret 就不吵 —— 明文是那種部署唯一的路，不是�
 })
 
 test("帶了有效簽章就不吵 —— 那正是我們在等的狀態", async () => {
-  const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "" })
+  const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "false" })
   const jwt = mintIdentity("s3cret", { user_id: "u1" })
   const lines = captureLog(() => {
     const got = mod.resolveCallerUserId({ method: "POST", url: "/v1/x", headers: { "x-sandbox-user-id": "u1", "x-sandbox-user-jwt": jwt } })
@@ -157,7 +157,7 @@ test("「帶了但驗不過」跟「沒帶」要分開講 —— 下一步不同
   // 帶了不收 → 過期，或兩邊不是同一把密鑰（改設定）。
   // 後者是這條路最可能的長期失敗模式：引擎存的那張票 30 分鐘過期。
   return (async () => {
-    const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "" })
+    const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "false" })
     const stale = mintIdentity("另一把不同的密鑰", { user_id: "u1" })
     const lines = captureLog(() => {
       mod.resolveCallerUserId({ method: "POST", url: "/v1/a", headers: { "x-sandbox-user-id": "u1", "x-sandbox-user-jwt": stale } })
@@ -176,7 +176,7 @@ test("「帶了但驗不過」跟「沒帶」要分開講 —— 下一步不同
 
 test("同一條路徑的兩種情況不會互相吃掉", () => {
   return (async () => {
-    const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "" })
+    const mod = await freshAuth({ SANDBOX_IDENTITY_SECRET: "s3cret", SANDBOX_REQUIRE_SIGNED_IDENTITY: "false" })
     const stale = mintIdentity("別把", { user_id: "u1" })
     const lines = captureLog(() => {
       // 同一條 route，先「帶了不收」再「沒帶」。去重的 key 若只看路徑，
