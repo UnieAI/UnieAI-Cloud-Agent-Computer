@@ -1,0 +1,108 @@
+# CAC sandbox plane on Kubernetes — EXAMPLE, not applied by anything yet.
+# SANDBOX_MODE=k8s + SANDBOX_K8S_ENABLED=on (off by default). See docs/k8s-backend.md.
+#
+# Prerequisites (installed by the cluster operator, not by CAC):
+#   - kubernetes-sigs/agent-sandbox controller + CRDs (agents.x-k8s.io/v1beta1 Sandbox)
+#   - gVisor (runsc) as a containerd runtime handler on the sandbox nodes
+#   - for GPU sandboxes: NVIDIA device plugin; runsc with --nvproxy as a second handler
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor-nvproxy
+handler: runsc-nvproxy   # containerd handler running runsc --nvproxy
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cac-sandboxes
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+# The runtime's own identity: Sandbox objects in cac-sandboxes, read pods, exec.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cac-runtime
+  namespace: cac-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: cac-runtime
+  namespace: cac-sandboxes
+rules:
+  - apiGroups: ["agents.x-k8s.io"]
+    resources: ["sandboxes"]
+    verbs: ["create", "get", "list", "watch", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: cac-runtime
+  namespace: cac-sandboxes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: cac-runtime
+subjects:
+  - kind: ServiceAccount
+    name: cac-runtime
+    namespace: cac-system
+---
+# No sandbox talks to another sandbox, ever.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-no-ingress
+  namespace: cac-sandboxes
+spec:
+  podSelector:
+    matchLabels: { unieai.sandbox: "1" }
+  policyTypes: ["Ingress"]
+---
+# networkPolicy=egress_deny → label unieai.network-policy=egress-deny → no egress at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-egress-deny
+  namespace: cac-sandboxes
+spec:
+  podSelector:
+    matchLabels: { unieai.network-policy: egress-deny }
+  policyTypes: ["Egress"]
+---
+# Default sandboxes: internet yes; cluster-internal ranges, node and metadata endpoints no.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-egress-default
+  namespace: cac-sandboxes
+spec:
+  podSelector:
+    matchLabels: { unieai.network-policy: default }
+  policyTypes: ["Egress"]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"]
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }

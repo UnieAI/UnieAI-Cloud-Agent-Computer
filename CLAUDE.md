@@ -50,6 +50,9 @@ a separate change, not something to do on the side.
   SeaweedFS filer only) or `s3` (rclone, any S3 API; P2).
 - `doctor/storage-doctor.mjs`: is the configured store usable. The bundle runs
   it before the server.
+- `cube/k8s/`: the Kubernetes backend (agent-sandbox CRD + gVisor), behind
+  `SANDBOX_K8S_ENABLED`, off by default. Skeleton: lifecycle only; exec and
+  files answer 501. See `docs/k8s-backend.md`.
 - `deploy/compose/`: the single-host bundle. `docker/sandbox-template/`: a
   generic sandbox image for it.
 
