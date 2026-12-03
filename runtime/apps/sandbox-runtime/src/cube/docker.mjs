@@ -750,6 +750,68 @@ export function selectOwnSandboxes(psOutput, instance) {
     .map(({ id }) => id);
 }
 
+/** The key a sandbox with NO instance label is counted under (not a valid instance name, so it cannot collide). */
+export const UNLABELED_INSTANCE = "(unlabeled)";
+
+/**
+ * Count sandbox containers per `unieai.instance` value, from `docker ps` rows
+ * `<id>\t<instance label>` (the shape selectOwnSandboxes reads; the id keeps an
+ * empty label from vanishing when dockerCmd trims the output). Pure.
+ * Returns `{ own, foreign: { "<instance>": n } }`.
+ */
+export function countSandboxesByInstance(psOutput, instance) {
+  let own = 0;
+  const foreign = {};
+  for (const line of String(psOutput || "").split("\n")) {
+    const [id = "", label = ""] = line.split("\t");
+    if (!id.trim()) continue;
+    const name = label.trim() || UNLABELED_INSTANCE;
+    if (name === instance) own += 1;
+    else foreign[name] = (foreign[name] || 0) + 1;
+  }
+  return { own, foreign };
+}
+
+/**
+ * Boot, docker mode: log ONE warn line when this dockerd runs sandboxes that
+ * belong to another instance. Adoption and reaping select by instance label
+ * EQUALITY (selectOwnSandboxes), so such sandboxes are invisible to this
+ * process: never adopted, never reaped, never counted. That is right for a
+ * neighbour (copilot-v2 production on the same dockerd), and silently wrong
+ * when they are this deployment's own sandboxes under its previous name:
+ * Rabi's in-tree copy defaults SANDBOX_INSTANCE to `copilot-v2`, this one to
+ * `cac`, so switching code without setting the variable strands every live
+ * sandbox. Read-only: lists, never touches. Docker unavailable → null, quietly.
+ */
+export async function warnForeignInstanceSandboxes({ instance = resolveSandboxInstance(), dockerRunner = dockerCmd, logger = log } = {}) {
+  let out;
+  try {
+    out = await dockerRunner([
+      "ps", "-a",
+      "--filter", "label=unieai.sandbox=1",
+      "--format", `{{.ID}}\t{{.Label "${SANDBOX_INSTANCE_LABEL}"}}`,
+    ], { timeoutMs: 10_000 });
+  } catch (err) {
+    logger("info", "sandbox.foreign_instance_scan_skipped", { error: String(err?.message || err).slice(0, 200) });
+    return null;
+  }
+  const counts = countSandboxesByInstance(out, instance);
+  const names = Object.keys(counts.foreign);
+  if (names.length) {
+    const total = names.reduce((n, k) => n + counts.foreign[k], 0);
+    logger("warn", "sandbox.foreign_instance_sandboxes", {
+      instance,
+      foreign: counts.foreign,
+      message: `${total} sandbox container(s) on this dockerd carry another ${SANDBOX_INSTANCE_LABEL} than "${instance}" (${names.join(", ")}). `
+        + "This process will not adopt, reap or count them. If they are THIS deployment's sandboxes under its previous name "
+        + "(Rabi's in-tree runtime labels them \"copilot-v2\"), stop this process and restart it with SANDBOX_INSTANCE=<that name> so they are adopted; "
+        + `otherwise they belong to another deployment and must be left alone. Containers with no instance label are counted as ${UNLABELED_INSTANCE}; `
+        + "no SANDBOX_INSTANCE value makes this process adopt those.",
+    });
+  }
+  return counts;
+}
+
 export async function reapOrphanContainers({ dockerRunner = dockerCmd, instance = resolveSandboxInstance(), reason = "boot" } = {}) {
   let ids = [];
   try {

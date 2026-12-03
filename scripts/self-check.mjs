@@ -90,7 +90,9 @@ for (const f of tests) {
 
 // 6. Routes without auth are a closed list. A new one must be reviewed for tenant data
 //    and added here on purpose. (P1: /metrics turned out to take no token at all.)
-const PUBLIC_ROUTES = new Set(["/^\\/healthz\\/?$/", "/^\\/metrics\\/?$/"]);
+// /v1/egress/wisp: its plain GET answers 426 and names nothing; the WebSocket on
+// the same path is authenticated by a one-use ticket (egress/proxy.mjs), not a token.
+const PUBLIC_ROUTES = new Set(["/^\\/healthz\\/?$/", "/^\\/metrics\\/?$/", "/^\\/v1\\/egress\\/wisp\\/?$/"]);
 const server = path.join(ROOT, "runtime/apps/sandbox-runtime/src/server.mjs");
 if (fs.existsSync(server)) {
   const lines = read(server).split("\n");
@@ -142,9 +144,42 @@ for (const f of files.filter((x) => !/\.test\.mjs$/.test(x))) {
   });
 }
 
+// 10. A sandbox process's output is decoded as ONE stream, never chunk by chunk.
+//     (contract 1.1: `chunk.toString("utf8")` / `String(c)` per stdout/stderr chunk
+//     turned a CJK character split across two pipe reads into two U+FFFD; found by
+//     the cac-client e2e, then in five collectors.) Use exec/utf8-chunks.mjs, or
+//     collect Buffers and decode once. Only what the handler DOES counts.
+for (const f of files.filter((x) => !/\.test\.mjs$/.test(x))) {
+  const src = read(f);
+  for (const m of src.matchAll(/\.on\(\s*["'](stdout|stderr)["']\s*,\s*\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>(?=([\s\S]{0,240}))/g)) {
+    const [, , param, rest] = m;
+    // A lookahead, so the next listener is matched on its own too.
+    const handler = rest.split(/\.on\(/)[0]; // this handler only, up to the next listener
+    if (new RegExp(`\\b${param}\\.toString\\(|\\bString\\(\\s*${param}\\s*\\)`).test(handler)) {
+      const line = src.slice(0, m.index).split("\n").length;
+      fail("utf8-chunks", rel(f), `line ${line} decodes each ${m[1]} chunk on its own; a character split across chunks becomes U+FFFD. Use chunkDecoder() from exec/utf8-chunks.mjs.`);
+    }
+  }
+}
+
+// 11. The egress proxy's test seam (`_setEgressTestHooks`: lets exact ip:port pairs
+//     past the private-address deny list and replaces the resolver) is reachable
+//     only from tests. It is a function, not configuration, precisely so nothing
+//     in production can turn it on; a non-test file that names it would be the
+//     one way to. (Contract 1.2, egress/proxy.mjs.)
+const SEAM_HOME = "runtime/apps/sandbox-runtime/src/egress/proxy.mjs";
+for (const f of files.filter((x) => !/\.test\.mjs$/.test(x) && rel(x) !== SEAM_HOME && rel(x) !== "scripts/self-check.mjs")) {
+  read(f).split("\n").forEach((line, i) => {
+    if (/^\s*(?:\/\/|\*)/.test(line)) return;
+    if (/\b_setEgressTestHooks\b/.test(line)) {
+      fail("egress-test-seam", rel(f), `line ${i + 1} names _setEgressTestHooks outside a test. Only *.test.mjs may weaken the egress deny list.`);
+    }
+  });
+}
+
 if (findings.length) {
   console.error(`self-check: ${findings.length} finding(s)\n`);
   for (const x of findings) console.error(`  ${x}`);
   process.exit(1);
 }
-console.log(`self-check: ok (${files.length} files, ${tests.length} tests, 9 checks)`);
+console.log(`self-check: ok (${files.length} files, ${tests.length} tests, 11 checks)`);

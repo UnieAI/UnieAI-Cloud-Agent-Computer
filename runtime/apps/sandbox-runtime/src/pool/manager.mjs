@@ -28,7 +28,11 @@ function lifecycleDetails(entry, extra = {}) {
     ...extra,
   };
 }
-import { getBackend, backendForMachine, bindSandboxBackend, releaseSandboxBackend } from "../cube/index.mjs";
+import {
+  getBackend, backendForMachine, backendForRuntime, bindSandboxBackend, defaultRuntimeName,
+  isRuntimeCapacityRefusal, releaseSandboxBackend, runtimeNameForMachine, runtimeTraits,
+} from "../cube/index.mjs";
+import { callerForNamespace, loadCallers, namespaceOfId } from "../shared/callers.mjs";
 import { resolveWorkspaceMountMode } from "../cube/host-mount.mjs";
 import {
   ACK_ENV,
@@ -120,7 +124,8 @@ function publicEntry(entry) {
     workspaceMode: entry.workspaceMode || "ephemeral",
     leasedAt: entry.leasedAt,
     lastActivityAt: entry.lastActivityAt,
-    ttlAt: entry.ttlAt
+    ttlAt: entry.ttlAt,
+    runtime: entry.runtime || null
   };
 }
 function emitPoolEvent(kind, entry, extra = {}) {
@@ -523,17 +528,36 @@ async function _allocateSandboxInner(params = {}) {
     // /workspace. Forwarded to backend.createSandbox; stub records the
     // path and logs it (no real bind-mount possible without container
     // isolation), real cube backend wires it through to the VM runtime.
-    workspaceMountPath
+    workspaceMountPath,
+    /**
+     * Named runtimes this allocation accepts, in order: the primary, then the
+     * fallbacks tried only when the one before refused for CAPACITY
+     * (cube/index.mjs isRuntimeCapacityRefusal). Empty/absent = the deployment
+     * default only, exactly as before runtimes existed. Ignored with `machine`
+     * (the server refuses that combination): a machine decides its backend.
+     * Names were validated by the caller of this function.
+     */
+    runtimes = null,
+    /**
+     * A namespaced caller's sandbox cap: { id, namespace, maxSandboxes }. Null
+     * for the shared token and for callers without one.
+     */
+    callerCap = null
   } = params;
+  const candidates = machine
+    ? [runtimeNameForMachine(machine)]
+    : (Array.isArray(runtimes) && runtimes.length ? runtimes.map((r) => r || defaultRuntimeName()) : [defaultRuntimeName()]);
+  const acceptedRuntimes = new Set(candidates);
   // The filer guard, BEFORE any backend work: refusing after a container exists
   // would leave one behind on a machine that has already decided not to serve.
   // It applies to cloud sandboxes only — a machine-bound one mounts nothing
-  // here and holds no filer route (cube/filer-exposure.mjs).
-  if (guardAppliesTo({ machine })) {
+  // here and holds no filer route (cube/filer-exposure.mjs), and neither does a
+  // runtime whose traits say it mounts nothing from the filer. A
+  // fallback runtime that does need it is checked when the loop reaches it.
+  if (guardAppliesTo({ machine }) && runtimeTraits(candidates[0]).filerRoute) {
     const verdict = await filerExposureVerdict();
     if (!verdict.ok) throw new SandboxError(verdict.code, verdict.reason, 503);
   }
-  const backend = backendForMachine(machine);
   const requestedMode = workspaceMode === "user" && userId ? "user" : "ephemeral";
   // The singleton slot for this (user, owner). Personal → user:<id>; a shared
   // project → group:<gid>. Distinct slots ⇒ distinct sandboxes.
@@ -555,8 +579,13 @@ async function _allocateSandboxInner(params = {}) {
   // error anywhere, because nothing was wrong — the sandbox was answering
   // exactly what it had been built to answer.
   const wantRoot = typeof machine?.root === "string" ? machine.root : "";
+  // …and to ONE RUNTIME (contract 1.1): a sandbox on runtime A is reused only by
+  // a request that accepts A, as its primary or one of its fallbacks. A request
+  // with no `runtime` accepts only the deployment default, so a legacy caller is
+  // never handed a sandbox on a runtime it did not ask for.
   const sameTarget = (existing) =>
-    (existing?.machineId || null) === wantMachine && (existing?.machineRoot ?? "") === wantRoot;
+    (existing?.machineId || null) === wantMachine && (existing?.machineRoot ?? "") === wantRoot
+    && (machine ? true : acceptedRuntimes.has(existing?.runtime || defaultRuntimeName()));
 
   // 2026-11-12 驗收：釋放中的沙盒不能再交出去。releaseSandboxBody 在把它從 active／bySession／byUser
   // 拿掉之前，會先 await 收終端機、收本機代理 —— 那段時間裡進來的 allocate 以前會拿到它（reconnect:true），
@@ -576,7 +605,7 @@ async function _allocateSandboxInner(params = {}) {
       existing = null;
     }
     if (existing && !sameTarget(existing)) {
-      log("info", "pool.session_target_changed", { sandboxId: existing.sandboxId, sessionId, from: `${existing.machineId}:${existing.machineRoot ?? ""}`, to: `${wantMachine}:${wantRoot}` });
+      log("info", "pool.session_target_changed", { sandboxId: existing.sandboxId, sessionId, from: `${existing.machineId}:${existing.machineRoot ?? ""}`, to: `${wantMachine}:${wantRoot}`, runtime: existing.runtime || null, accepted: [...acceptedRuntimes] });
       bySession.delete(sessionId);
     } else if (existing) {
       existing.lastActivityAt = nowMs();
@@ -620,6 +649,26 @@ async function _allocateSandboxInner(params = {}) {
         `This organization already has ${verdict.active} active cloud sandboxes (limit ${verdict.limit}).`,
         429,
         { retry_after: 30, org_id: verdict.orgId, active: verdict.active, limit: verdict.limit },
+      );
+    }
+  }
+
+  // ── A namespaced caller's own cap (CAC_CALLERS limits.max_sandboxes) ────────
+  // After both reuse paths (handing back an existing sandbox is not a new
+  // allocation) and, like every cap below, counting allocations still starting:
+  // the placeholder is registered further down with no await in between, so two
+  // concurrent allocates for this caller cannot both see room for one more.
+  if (callerCap?.maxSandboxes != null) {
+    const current = callerSandboxCount(callerCap.namespace);
+    if (current >= callerCap.maxSandboxes) {
+      log("warn", "pool.caller_cap_exceeded", { caller: callerCap.id, active: current, limit: callerCap.maxSandboxes });
+      // The capacity family (503 + retry_after, what callers already retry on),
+      // told apart by details.reason.
+      throw new SandboxError(
+        "pool_exhausted",
+        `Caller ${callerCap.id} already has ${current} sandboxes (limit ${callerCap.maxSandboxes}).`,
+        503,
+        { reason: "caller_cap", retry_after: 10, caller: callerCap.id, active: current, limit: callerCap.maxSandboxes },
       );
     }
   }
@@ -686,25 +735,37 @@ async function _allocateSandboxInner(params = {}) {
   //
   // 所以分開數，也分開講。順帶：兩個數字都放進錯誤細節裡，因為「滿了」到底是
   // 主機滿了還是有東西沒回收，讀那句話的人必須分得出來。
+  //
+  // A third kind (contract 1.1): a runtime whose traits say `hostCapacity:
+  // false` runs here but is not what SANDBOX_POOL_TOTAL_MAX sizes — that
+  // number is for containers — and its backend caps it itself. It is counted apart, and the total is checked in
+  // the allocation loop below, per runtime, so a request whose primary runtime
+  // is full can still land on its fallback.
   let hostActive = 0;
   let machineActive = 0;
   // 開機中的也算（2026-11-12 驗收）：配置鎖是每個 owner slot 一把，不同使用者同時冷開機互不等待，
   // 以前每一個都看到 hostActive=9 就各開一台，SANDBOX_POOL_TOTAL_MAX=10 的主機一口氣變成 9+N 台。
   for (const e of [...active.values(), ..._startingAll]) {
     if (e.machineKind) machineActive += 1;
-    else hostActive += 1;
+    else if (runtimeTraits(e.runtime || defaultRuntimeName()).hostCapacity) hostActive += 1;
   }
   const policy = getPoolPolicy();
   const totalMax = effectiveTotalMax(policy);
-  if (!machine && hostActive >= totalMax) {
-    log("warn", "pool.exhausted", { hostActive, machineActive, limit: totalMax, fromSettings: policy.cap.enabled });
-    throw new SandboxError(
+  /** The docker host's total, for one more sandbox on a host-capacity runtime; `self` (this allocation's placeholder) is not counted. */
+  const hostTotalRefusal = (self) => {
+    let n = 0;
+    for (const e of [...active.values(), ..._startingAll]) {
+      if (e !== self && !e.machineKind && runtimeTraits(e.runtime || defaultRuntimeName()).hostCapacity) n += 1;
+    }
+    if (n < totalMax) return null;
+    log("warn", "pool.exhausted", { hostActive: n, machineActive, limit: totalMax, fromSettings: policy.cap.enabled });
+    return new SandboxError(
       "pool_exhausted",
-      `Sandbox pool exhausted: ${hostActive} sandboxes are running on this host (max ${totalMax}).`,
+      `Sandbox pool exhausted: ${n} sandboxes are running on this host (max ${totalMax}).`,
       503,
-      { retry_after: 5, host_active: hostActive, machine_bound: machineActive, limit: totalMax },
+      { retry_after: 5, host_active: n, machine_bound: machineActive, limit: totalMax },
     );
-  }
+  };
   // 依主機資源（平台設定的開關）：數量還沒到上限，但這台主機已經沒有餘裕了 —— 記憶體、
   // CPU 負載或磁碟任何一樣過線就不開新的。只管雲端沙盒（使用者自己的電腦不吃這台的資源）。
   if (!machine && policy.adaptive.enabled) {
@@ -732,7 +793,7 @@ async function _allocateSandboxInner(params = {}) {
     );
   }
 
-  const placeholder = { sessionId: sessionId || null, userId: userId || null, endUserId: endUserId || null, ownerSlot: requestedMode === "user" && userId ? ownerSlot : null, workspaceOwner: requestedMode === "user" ? (workspaceOwner || `user:${userId || ""}`) : null, machineKind: machine?.kind || null, startedAt: nowMs() };
+  const placeholder = { sessionId: sessionId || null, userId: userId || null, endUserId: endUserId || null, ownerSlot: requestedMode === "user" && userId ? ownerSlot : null, workspaceOwner: requestedMode === "user" ? (workspaceOwner || `user:${userId || ""}`) : null, machineKind: machine?.kind || null, runtime: candidates[0], startedAt: nowMs() };
   if (placeholder.sessionId) _startingBySession.set(placeholder.sessionId, placeholder);
   if (placeholder.ownerSlot) _startingBySlot.set(placeholder.ownerSlot, placeholder);
   _startingAll.add(placeholder);
@@ -742,34 +803,68 @@ async function _allocateSandboxInner(params = {}) {
     if (placeholder.ownerSlot && _startingBySlot.get(placeholder.ownerSlot) === placeholder) _startingBySlot.delete(placeholder.ownerSlot);
   };
   let created;
+  let backend;
+  let usedRuntime;
   try {
-    created = await backend.createSandbox({
-      userId, sessionId, image, resourceQuota, ttlSec, networkPolicy,
-      // Recorded on the container (docker labels) so a restarted process can
-      // adopt it with the caller's own idle window. Other backends ignore it.
-      idleTimeoutSec,
-      // SSH 後端用它解析目標機器；docker / cube 後端會忽略這個欄位。
-      machine,
-      // Phase 4.2: when set, backend should bind-mount this host path into
-      // the container's /workspace (cube backend honours it; stub records
-      // the association for diagnostics only).
-      workspaceMountPath: workspaceMountPath || null,
-      // The agent-next engine sends workspace_owner (user:<id>) + mode "user"
-      // and NO mount path — the docker backend derives the S3 weed-mount
-      // location from these (see docker.mjs resolveWorkspaceLocation).
-      workspaceMode,
-      workspaceOwner,
-      // Tenant tags forwarded to backend (Cube vendor labels them on the VM
-      // for per-tenant resource accounting; stub ignores). end_user_id and
-      // user_id are also reflected here so a backend driver can write them
-      // as cloud labels without needing the manager-level entry shape.
-      metadata: {
-        ...(metadata || {}),
-        user_id: userId || null,
-        end_user_id: endUserId || null,
-        session_id: sessionId || null
+    // The primary runtime, then each fallback — but only past a CAPACITY
+    // refusal (full, busy, down). Any other error is the answer as it is. The
+    // placeholder stays registered across attempts, so the caps above keep
+    // counting this allocation while it moves between runtimes.
+    for (let i = 0; i < candidates.length; i += 1) {
+      const runtime = candidates[i];
+      placeholder.runtime = runtime;
+      try {
+        if (!machine) {
+          const traits = runtimeTraits(runtime);
+          // A fallback that mounts from the filer meets the guard the primary skipped.
+          if (i > 0 && traits.filerRoute && guardAppliesTo({ machine })) {
+            const verdict = await filerExposureVerdict();
+            if (!verdict.ok) throw new SandboxError(verdict.code, verdict.reason, 503);
+          }
+          // In the same synchronous block as the placeholder for the first
+          // candidate (no await above for i = 0), so two concurrent allocations
+          // cannot both see room for one more.
+          if (traits.hostCapacity) {
+            const refusal = hostTotalRefusal(placeholder);
+            if (refusal) throw refusal;
+          }
+        }
+        backend = machine ? backendForMachine(machine) : backendForRuntime(runtime);
+        created = await backend.createSandbox({
+          userId, sessionId, image, resourceQuota, ttlSec, networkPolicy,
+          // Recorded on the container (docker labels) so a restarted process can
+          // adopt it with the caller's own idle window. Other backends ignore it.
+          idleTimeoutSec,
+          // SSH 後端用它解析目標機器；docker / cube 後端會忽略這個欄位。
+          machine,
+          // Phase 4.2: when set, backend should bind-mount this host path into
+          // the container's /workspace (cube backend honours it; stub records
+          // the association for diagnostics only).
+          workspaceMountPath: workspaceMountPath || null,
+          // The agent-next engine sends workspace_owner (user:<id>) + mode "user"
+          // and NO mount path — the docker backend derives the S3 weed-mount
+          // location from these (see docker.mjs resolveWorkspaceLocation).
+          workspaceMode,
+          workspaceOwner,
+          // Tenant tags forwarded to backend (Cube vendor labels them on the VM
+          // for per-tenant resource accounting; stub ignores). end_user_id and
+          // user_id are also reflected here so a backend driver can write them
+          // as cloud labels without needing the manager-level entry shape.
+          metadata: {
+            ...(metadata || {}),
+            user_id: userId || null,
+            end_user_id: endUserId || null,
+            session_id: sessionId || null
+          }
+        });
+        usedRuntime = runtime;
+        break;
+      } catch (err) {
+        const next = candidates[i + 1];
+        if (!next || !isRuntimeCapacityRefusal(err)) throw err;
+        log("warn", "pool.runtime_fallback", { from: runtime, to: next, code: err.code, reason: err.details?.reason || null, userId, sessionId });
       }
-    });
+    }
   } finally {
     // 成功時下面馬上 active.set，之後階段由 entry 自己答（還原中仍是 starting）。
     dropPlaceholder();
@@ -803,6 +898,9 @@ async function _allocateSandboxInner(params = {}) {
   // resolves every path against the folder it was created with, so the folder
   // is as much a part of its identity as the machine (see `sameTarget`).
   entry.machineRoot = typeof machine?.root === "string" ? machine.root : "";
+  // The runtime it actually landed on (after any capacity fallback). Reuse is
+  // keyed on it (`sameTarget`), replies and metrics report it.
+  entry.runtime = usedRuntime;
   // A machine-bound sandbox is a routing record, not a container on this host.
   // Drop its idle deadline entirely so nothing can quietly expire the user's
   // link to their own computer (the reaper checks machineKind too — this is
@@ -820,8 +918,10 @@ async function _allocateSandboxInner(params = {}) {
   // gets pre-Phase-2 behavior: tools install packages on demand).
   // Rabi Local: the environment IS the user's machine; there is no manifest to
   // replay onto it, and reading one would just be a refused path on the daemon.
-  entry.restorePromise = entry.machineKind === "local"
-    ? Promise.resolve({ status: "skipped", reason: "local_machine" })
+  // Same for a runtime that cannot replay one (traits.envRestore: false — e.g. an
+  // environment with no package managers to replay it with).
+  entry.restorePromise = entry.machineKind === "local" || (!entry.machineKind && !runtimeTraits(entry.runtime).envRestore)
+    ? Promise.resolve({ status: "skipped", reason: entry.machineKind === "local" ? "local_machine" : `runtime_${entry.runtime}` })
     : restoreFromManifest({ backend, sandboxId: entry.sandboxId })
     .then((result) => {
       log("info", "pool.restore_finished", {
@@ -846,7 +946,7 @@ async function _allocateSandboxInner(params = {}) {
 
   log("info", "pool.allocated", {
     sandboxId: entry.sandboxId, userId, endUserId, sessionId,
-    workspaceMode: entry.workspaceMode
+    workspaceMode: entry.workspaceMode, runtime: entry.runtime
   });
   emitPoolEvent("created", entry);
   emitLifecycleEvent(entry.sandboxId, "start", lifecycleDetails(entry));
@@ -857,7 +957,8 @@ async function _allocateSandboxInner(params = {}) {
   // first action deletes a file left nothing to restore from. Fire-and-forget
   // (git add -A + write-tree over the fresh weed-mount); dedupe inside
   // snapshotCreate skips the commit when the tree matches the tip.
-  if (entry.workspaceMode === "user" && userId && entry.machineKind !== "local") {
+  // Not on a runtime without version history (traits.snapshots: false).
+  if (entry.workspaceMode === "user" && userId && entry.machineKind !== "local" && (entry.machineKind || runtimeTraits(entry.runtime).snapshots)) {
     import("../snapshot/index.mjs")
       .then(({ snapshotCreate }) => snapshotCreate(entry.sandboxId))
       .then(() => log("info", "pool.baseline_snapshot", { sandboxId: entry.sandboxId }))
@@ -1007,6 +1108,8 @@ export function registerAdoptedSandbox(record, backend, { now = nowMs() } = {}) 
   entry.machineKind = null;
   entry.machineId = null;
   entry.machineRoot = "";
+  // Only the deployment default backend adopts (docker); see adoptOrphanSandboxes.
+  entry.runtime = defaultRuntimeName();
   entry.restorePromise = null; // its environment is the one it already has
   entry.adopted = true;
   entry.adoptedAt = now;
@@ -1179,6 +1282,7 @@ export function adoptOrphanSandboxes({
       entries = entries.filter((e) => !dropped.has(e));
     }
     log("info", "pool.adoption_finished", { adopted: entries.length, reaped: reaped.length });
+    warnOrphanNamespaces([...active.values()]);
     return { adopted: entries, reaped };
   })();
   _adoption = run;
@@ -1333,6 +1437,7 @@ async function releaseSandboxImpl(sandboxId, { keepWorkspace = false, destroy = 
     userId: entry.userId || null,
     ownerSlot: entry.workspaceMode === "user" && entry.userId ? ownerSlotOf(entry.userId, entry.workspaceOwner) : null,
     machineKind: entry.machineKind || null,
+    runtime: entry.runtime || null,
     since: nowMs(),
     doneAt: null,
   };
@@ -1518,8 +1623,69 @@ export function listActive() {
     status: entry.status,
     leasedAt: entry.leasedAt,
     lastActivityAt: entry.lastActivityAt,
-    ttlAt: entry.ttlAt
+    ttlAt: entry.ttlAt,
+    runtime: entry.runtime || defaultRuntimeName()
   }));
+}
+
+/**
+ * Sandboxes whose user id LOOKS namespaced (`<x>--<id>`, x shaped like a
+ * namespace) while x is not a configured caller: the namespace was removed
+ * from CAC_CALLERS while they were alive. To this process they read as the
+ * shared token's (raw ids, events to the global callback). Nothing is guessed
+ * here, because a legacy id may legitimately contain "--": this only counts
+ * them per prefix. Pure; no user ids in the result.
+ */
+export function orphanNamespaceCounts(entries, callers = loadCallers()) {
+  const configured = new Set(callers.map((c) => c.namespace));
+  const counts = {};
+  for (const e of entries) {
+    const id = e?.userId || e?.sessionId || "";
+    const m = /^([a-z][a-z0-9]{1,31})--./.exec(id);
+    if (m && !configured.has(m[1])) counts[m[1]] = (counts[m[1]] || 0) + 1;
+  }
+  return counts;
+}
+
+/** One warn line (`sandbox.orphan_namespace`) when any adopted/live sandbox looks orphaned; never user ids. */
+export function warnOrphanNamespaces(entries, { callers = loadCallers(), logger = log } = {}) {
+  const prefixes = orphanNamespaceCounts(entries, callers);
+  const names = Object.keys(prefixes);
+  if (!names.length) return prefixes;
+  logger("warn", "sandbox.orphan_namespace", {
+    prefixes,
+    count: names.reduce((n, k) => n + prefixes[k], 0),
+    message: "These sandboxes carry a user id shaped <namespace>--<id> whose namespace is not in CAC_CALLERS (removed while they were alive?). "
+      + "This process treats them as the shared token's: it lists them for it and sends their lifecycle events to SANDBOX_LIFECYCLE_CALLBACK_URL. "
+      + "If the namespace was removed on purpose, release them; if not, restore the caller entry and restart.",
+  });
+  return prefixes;
+}
+
+/**
+ * How many sandboxes a caller namespace holds right now: live ones plus
+ * allocations still starting (their placeholders carry the user id, which
+ * carries the namespace). What limits.max_sandboxes is checked against.
+ */
+export function callerSandboxCount(namespace) {
+  if (!namespace) return 0;
+  let n = 0;
+  for (const e of [...active.values(), ..._startingAll]) {
+    if (namespaceOfId(e?.userId || e?.sessionId || "") === namespace) n += 1;
+  }
+  return n;
+}
+
+/**
+ * The most CPUs this sandbox may ever get: its caller's limits.per_sandbox.cpus,
+ * or null. Read from the namespace its user id carries, so it also holds for
+ * sandboxes adopted after a restart. The dynamic CPU tuner never bursts past it.
+ */
+export function cpuCeilingFor(sandboxId) {
+  const entry = active.get(sandboxId);
+  if (!entry) return null;
+  const caller = callerForNamespace(namespaceOfId(entry.userId || entry.sessionId || ""));
+  return caller?.limits?.perSandbox?.cpus ?? null;
 }
 
 /**

@@ -8,14 +8,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  PIN_CONTAINER_NAME,
+  LEGACY_PIN_CONTAINER_NAME,
+  PIN_INSTANCE_LABEL_KEY,
   PIN_LABEL_KEY,
   PIN_LABEL_VALUE,
   ensureImagePin,
+  pinContainerName,
+  pinInstance,
   rebuildCommand,
 } from "./image-pin.mjs";
 
 const IMAGE = "cm-agent-sandbox:weed-mount";
+/** This process's own pin (SANDBOX_INSTANCE, default cac). */
+const PIN_CONTAINER_NAME = pinContainerName();
 
 /**
  * A tiny in-memory stand-in for the slice of the docker CLI this module
@@ -48,6 +53,12 @@ function makeFakeDocker({ images = {}, containers = {} } = {}) {
       const name = args.at(-1);
       const c = containers[name];
       if (!c) return { code: 1, stdout: "", stderr: `Error: No such object: ${name}\n` };
+      const format = args[args.indexOf("--format") + 1] ?? "";
+      // `{{.Image}}|{{index .Config.Labels "K1"}}|{{index .Config.Labels "K2"}}` — docker prints "<no value>" for a missing label.
+      if (format.includes("|")) {
+        const keys = [...format.matchAll(/index \.Config\.Labels "([^"]+)"/g)].map((m) => m[1]);
+        return { code: 0, stdout: `${[c.image, ...keys.map((k) => c.labels?.[k] ?? "<no value>")].join("|")}\n`, stderr: "" };
+      }
       return { code: 0, stdout: `${c.image}\n`, stderr: "" };
     }
 
@@ -90,9 +101,115 @@ test("no pin exists yet: one gets created, bound to the image's CURRENT id", asy
   assert.equal(result.imageId, "sha256:aaa");
 
   const pin = runner.containers[PIN_CONTAINER_NAME];
-  assert.ok(pin, "the pin container now exists under the fixed name");
+  assert.ok(pin, "the pin container now exists under this instance's name");
   assert.equal(pin.image, "sha256:aaa", "created FROM THE ID, not the tag");
   assert.equal(pin.labels[PIN_LABEL_KEY], PIN_LABEL_VALUE);
+  assert.equal(pin.labels[PIN_INSTANCE_LABEL_KEY], pinInstance());
+});
+
+// ── one pin per instance (T2 2026-12-03: two runtimes on one dockerd rm'd each other's pin) ──────────
+
+/** Two images, the way copilot-v2 and CAC sit side by side on one dockerd during the cut-over. */
+const TWO = () => makeFakeDocker({ images: { "cm-agent-sandbox:weed-mount": "sha256:aaa", "cac-sandbox:1": "sha256:bbb" } });
+const pinnedIds = (runner) => new Set(Object.values(runner.containers).map((c) => c.image));
+
+test("two runtimes on one dockerd (different SANDBOX_INSTANCE) keep BOTH sandbox images pinned, tick after tick", async () => {
+  const d = TWO();
+  for (let tick = 0; tick < 3; tick++) {
+    await ensureImagePin({ image: "cm-agent-sandbox:weed-mount", instance: "copilot-v2", runner: d });
+    await ensureImagePin({ image: "cac-sandbox:1", instance: "cac", runner: d });
+    assert.ok(pinnedIds(d).has("sha256:aaa"), `tick ${tick}: image A lost its pin: ${JSON.stringify(d.containers)}`);
+    assert.ok(pinnedIds(d).has("sha256:bbb"), `tick ${tick}: image B lost its pin: ${JSON.stringify(d.containers)}`);
+  }
+  assert.deepEqual(Object.keys(d.containers).sort(), [pinContainerName("cac"), pinContainerName("copilot-v2")]);
+  assert.ok(!d.calls.some((a) => a[0] === "rm"), "neither ever removes the other's pin");
+});
+
+test("upgrade: our pre-upgrade bare-named pin is removed only AFTER our own pin holds the image (never unprotected)", async () => {
+  const d = makeFakeDocker({
+    images: { [IMAGE]: "sha256:aaa" },
+    containers: { [LEGACY_PIN_CONTAINER_NAME]: { image: "sha256:aaa", labels: { [PIN_LABEL_KEY]: PIN_LABEL_VALUE, "ava.image-pin.for": IMAGE } } },
+  });
+  const r = await ensureImagePin({ image: IMAGE, instance: "copilot-v2", runner: d });
+  assert.equal(r.action, "created");
+  assert.equal(r.legacy, "removed");
+  assert.deepEqual(Object.keys(d.containers), [pinContainerName("copilot-v2")], "no orphan left behind");
+  const createAt = d.calls.findIndex((a) => a[0] === "create");
+  const rmAt = d.calls.findIndex((a) => a[0] === "rm" && a.at(-1) === LEGACY_PIN_CONTAINER_NAME);
+  assert.ok(createAt >= 0 && rmAt > createAt, `create (${createAt}) must come before removing the old pin (${rmAt})`);
+});
+
+test("upgrade: our bare-named pin for a stale id of OUR tag is ours too (removed once the new pin holds the current id)", async () => {
+  const d = makeFakeDocker({
+    images: { [IMAGE]: "sha256:new" },
+    containers: { [LEGACY_PIN_CONTAINER_NAME]: { image: "sha256:old", labels: { [PIN_LABEL_KEY]: PIN_LABEL_VALUE, "ava.image-pin.for": IMAGE } } },
+  });
+  const r = await ensureImagePin({ image: IMAGE, instance: "copilot-v2", runner: d });
+  assert.equal(r.legacy, "removed");
+  assert.deepEqual(Object.values(d.containers).map((c) => c.image), ["sha256:new"]);
+});
+
+test("a not-yet-upgraded neighbour's bare-named pin (another image) is left alone", async () => {
+  const d = makeFakeDocker({
+    images: { "cac-sandbox:1": "sha256:bbb", [IMAGE]: "sha256:aaa" },
+    containers: { [LEGACY_PIN_CONTAINER_NAME]: { image: "sha256:aaa", labels: { [PIN_LABEL_KEY]: PIN_LABEL_VALUE, "ava.image-pin.for": IMAGE } } },
+  });
+  const r = await ensureImagePin({ image: "cac-sandbox:1", instance: "cac", runner: d });
+  assert.equal(r.legacy, "kept_other_image");
+  assert.ok(d.containers[LEGACY_PIN_CONTAINER_NAME], "the neighbour's image keeps its only protection");
+  assert.ok(pinnedIds(d).has("sha256:aaa") && pinnedIds(d).has("sha256:bbb"));
+});
+
+test("a neighbour running the SAME image id under its own tag keeps its bare-named pin (our pin dies with us)", async () => {
+  const d = makeFakeDocker({
+    images: { "cm-agent-sandbox:mine": "sha256:aaa" },
+    containers: { [LEGACY_PIN_CONTAINER_NAME]: { image: "sha256:aaa", labels: { [PIN_LABEL_KEY]: PIN_LABEL_VALUE, "ava.image-pin.for": "cm-agent-sandbox:theirs" } } },
+  });
+  const r = await ensureImagePin({ image: "cm-agent-sandbox:mine", instance: "t3", runner: d });
+  assert.equal(r.legacy, "kept_other_image");
+  assert.ok(d.containers[LEGACY_PIN_CONTAINER_NAME]);
+});
+
+test("a bare-named pin labelled with ANOTHER instance is never ours, even for the same image", async () => {
+  const d = makeFakeDocker({
+    images: { [IMAGE]: "sha256:aaa" },
+    containers: { [LEGACY_PIN_CONTAINER_NAME]: { image: "sha256:aaa", labels: { [PIN_LABEL_KEY]: PIN_LABEL_VALUE, "ava.image-pin.for": IMAGE, [PIN_INSTANCE_LABEL_KEY]: "cac" } } },
+  });
+  const r = await ensureImagePin({ image: IMAGE, instance: "copilot-v2", runner: d });
+  assert.equal(r.legacy, "kept_other_instance");
+  assert.ok(d.containers[LEGACY_PIN_CONTAINER_NAME]);
+});
+
+test("if our own pin cannot be created, the bare-named pin is not touched (it may be the image's only protection)", async () => {
+  const d = makeFakeDocker({
+    images: { [IMAGE]: "sha256:aaa" },
+    containers: { [LEGACY_PIN_CONTAINER_NAME]: { image: "sha256:aaa", labels: { [PIN_LABEL_KEY]: PIN_LABEL_VALUE, "ava.image-pin.for": IMAGE } } },
+  });
+  const failingCreate = async (call) => (call.args[0] === "create" ? { code: 1, stdout: "", stderr: "Error: no space left\n" } : d(call));
+  const r = await ensureImagePin({ image: IMAGE, instance: "copilot-v2", runner: failingCreate });
+  assert.equal(r.action, "create_failed");
+  assert.ok(d.containers[LEGACY_PIN_CONTAINER_NAME], "still protected by the old pin");
+  assert.ok(!d.calls.some((a) => a[0] === "rm"));
+});
+
+test("steady state after the upgrade: kept, and the (already gone) bare-named pin costs one inspect, no rm", async () => {
+  const d = makeFakeDocker({ images: { [IMAGE]: "sha256:aaa" } });
+  await ensureImagePin({ image: IMAGE, instance: "copilot-v2", runner: d });
+  d.calls.length = 0;
+  const r = await ensureImagePin({ image: IMAGE, instance: "copilot-v2", runner: d });
+  assert.equal(r.action, "kept");
+  assert.equal(r.legacy, "none");
+  assert.ok(!d.calls.some((a) => a[0] === "rm" || a[0] === "create"));
+});
+
+test("the pin's instance follows cube/docker.mjs resolveSandboxInstance (same default, same rule)", async () => {
+  const { resolveSandboxInstance } = await import("./docker.mjs");
+  for (const env of [{}, { SANDBOX_INSTANCE: "" }, { SANDBOX_INSTANCE: "cac" }, { SANDBOX_INSTANCE: " prod-1.a_b " }]) {
+    assert.equal(pinInstance(env), resolveSandboxInstance(env), JSON.stringify(env));
+  }
+  assert.equal(pinContainerName("cac"), "ava-sandbox-image-pin-cac");
+  // An invalid instance fails the boot elsewhere; it is never spliced into a docker name here.
+  assert.equal(pinInstance({ SANDBOX_INSTANCE: "bad name;rm" }), pinInstance({}));
 });
 
 test("the pin is created with a command that never runs, so an accidental start is harmless", async () => {

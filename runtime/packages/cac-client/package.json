@@ -1,0 +1,23 @@
+{
+  "name": "@unieai/cac-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Server-side client for UnieAI Cloud Agent Computer (contract 1.x). Never ship a caller key to a browser.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "default": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/index.mjs",
+    "src/sse.mjs",
+    "src/index.d.ts"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

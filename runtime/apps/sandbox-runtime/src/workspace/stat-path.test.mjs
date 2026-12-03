@@ -46,7 +46,10 @@ test("每一個路徑：stat 的答案 = 清單的答案", async () => {
 });
 
 test("a.txt 不會被 a.txt.bak 冒充：大小是它自己的", async () => {
-  assert.deepEqual(await statWorkspacePath(OWNER, "a.txt"), { type: "file", size: 3, mtimeMs: 0 });
+  const { etag, ...rest } = await statWorkspacePath(OWNER, "a.txt");
+  assert.deepEqual(rest, { type: "file", size: 3, mtimeMs: 0 });
+  // The version token (workspace/version-token.mjs) is the listing's, not the backup's.
+  assert.equal(etag, (await listWorkspaceManifest(OWNER)).entries["a.txt"].etag);
 });
 
 test("NFD 鍵的檔案用 NFC 名字問得到（清單也是這樣呈現它）", async () => {
