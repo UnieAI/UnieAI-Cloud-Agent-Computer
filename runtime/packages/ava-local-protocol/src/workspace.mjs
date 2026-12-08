@@ -67,7 +67,7 @@ function normalizeRoot(root) {
   const body = drive ? raw.slice(2) : raw;
   if (!drive && !body.startsWith("/")) return ""; // not an absolute folder — nothing to anchor to
   const joined = tidySegments(body.split("/")).join("/");
-  return `${drive}/${joined}`.replace(/\/+$/, "") || (drive ? `${drive}/` : "/");
+  return `${drive}/${joined}`;
 }
 
 /**
@@ -103,5 +103,5 @@ export function workspacePath(root, requested) {
     if (!out.length) return null;
     out.pop();
   }
-  return out.length ? `${base}/${out.join("/")}` : base;
+  return out.length ? `${base.replace(/\/$/, "")}/${out.join("/")}` : base;
 }

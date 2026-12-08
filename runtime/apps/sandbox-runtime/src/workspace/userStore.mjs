@@ -57,6 +57,7 @@ import { PreconditionFailedError, putObject, getObject, headObject, deleteObject
 import { tenantRoot, tenantObjectLocation, tenantWorkspaceLocation } from "./tenant-store.mjs";
 import { log } from "../shared/log.mjs";
 import { skillInstallSlugOf } from "./skill-install-path.mjs";
+import { createWorkspaceScanCache } from "./scan-cache.mjs";
 import { versionToken } from "./version-token.mjs";
 
 const MANIFEST_VERSION = 1;
@@ -694,15 +695,18 @@ async function hasObjectsUnder(owner, rel) {
   return false;
 }
 
-/**
- * Build a manifest by listing ACTUAL S3 objects under the owner prefix — the
- * source of truth for a FUSE/weed-mounted workspace, where bash + uploads write
- * bytes straight to S3 at their logical path and the legacy `.manifest.json`
- * index is never updated. Returns the same `{version,userId,updatedAt,entries}`
- * shape as loadManifest so the panel's tree builder is unchanged; the app layer
- * still applies its own hides/virtual-folder surfacing on top.
- */
-export async function listWorkspaceManifest(owner) {
+const workspaceScans = createWorkspaceScanCache(walkSkippingHeavyDirs);
+
+export function workspaceScan(owner, options) {
+  return workspaceScans.get(tenantWorkspaceLocation(owner), options);
+}
+
+export function invalidateWorkspaceScan(owner) {
+  workspaceScans.invalidate(tenantWorkspaceLocation(owner));
+}
+
+/** List the live S3/FUSE files and add the virtual platform folders for the panel. */
+export async function listWorkspaceManifest(owner, { fresh = true } = {}) {
   // Both listings are scoped by the same location type as every write: the
   // prefix and the bucket come out of one `owner`, so a tenant cannot list into
   // another's bucket even when their collapsed prefixes are identical strings.
@@ -718,7 +722,7 @@ export async function listWorkspaceManifest(owner) {
   // **走樹，不要扁平列舉。** 見 `walkSkippingHeavyDirs` 的說明：扁平列舉會把
   // 上限花在 node_modules 裡面，然後字典序排在它後面的每一個檔案安靜消失。
   const [ws, plat] = await Promise.all([
-    walkSkippingHeavyDirs(wsAt),
+    workspaceScan(owner, { fresh }),
     walkSkippingHeavyDirs(platAt).catch(() => ({ objs: [], dirs: [], truncated: false, scanned: 0 })),
   ]);
   const objs = [];

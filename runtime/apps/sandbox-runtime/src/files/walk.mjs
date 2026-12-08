@@ -20,14 +20,15 @@ const SKIP_DIRS = new Set([".git", "node_modules", "__pycache__", ".venv", ".cac
  * hydrate cycle. Non-empty directories are implied by their file
  * contents and don't need recording.
  */
-export async function walkWorkspace(sandboxId, root = "/", { includeEmptyDirs = false } = {}) {
+export async function walkWorkspace(sandboxId, root = "/", { includeEmptyDirs = false, strict = false } = {}) {
   const backend = getBackend(sandboxId);
   const out = [];
   async function walk(dir) {
     let entries;
     try {
       entries = await backend.listFiles(sandboxId, dir);
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return 0;
     }
     let descendantFileCount = 0;
@@ -63,7 +64,7 @@ export function diffAgainstBaseline(current, baseline) {
   const changed = [];
   for (const entry of current) {
     const prior = baselineByPath.get(entry.path);
-    if (!prior || prior.size !== entry.size || prior.mtimeMs !== entry.mtimeMs) {
+    if (!prior || prior.size !== entry.size || prior.mtimeMs !== entry.mtimeMs || prior.etag !== entry.etag) {
       changed.push(entry);
     }
   }

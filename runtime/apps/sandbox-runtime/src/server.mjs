@@ -70,6 +70,7 @@ import {
   gcExitedProcesses
 } from "./exec/processManager.mjs";
 import { MACHINE_RUNTIMES, defaultRuntimeName, getBackend, getRelayBackend, isKnownRuntime, listRuntimes } from "./cube/index.mjs";
+import { authorizeImageOverride } from "./cube/image-allowlist.mjs";
 import { listMachineTerminals } from "./terminal/machine-list.mjs";
 import { invoke as relayInvoke, machineSupportsOp } from "./relay/registry.mjs";
 import { healthzVerdict } from "./cube/tree-health.mjs";
@@ -89,7 +90,7 @@ import { handleUserWorkspaceUpload } from "./files/user-workspace-upload.mjs";
 import { quotaService, limits as quotaLimits, startQuotaEnforcer } from "./quota/index.mjs";
 import { handleDownload, handleList } from "./files/download.mjs";
 import { processBatchWrite } from "./files/batch.mjs";
-import { captureBaseline, clearBaseline, persistArtifacts } from "./artifacts/persist.mjs";
+import { prepareArtifactBaseline, persistArtifacts } from "./artifacts/persist.mjs";
 import { loadManifest, listWorkspaceManifest, statWorkspacePath, updateManifest, SKIP_WRITE, readFile, deleteFile, isSystemDeleteProtected } from "./workspace/userStore.mjs";
 import { toWorkspaceRelativePath } from "./workspace/guard.mjs";
 import { checkAndDelete, readConditions } from "./workspace/versioned.mjs";
@@ -734,6 +735,18 @@ const routes = [
       const callerCap = req.cacCaller?.limits?.maxSandboxes != null
         ? { id: req.cacCaller.id, namespace: req.cacCaller.namespace, maxSandboxes: req.cacCaller.limits.maxSandboxes }
         : null;
+      // Per-sandbox image (benchmarks run each task in its own image). Refused
+      // unless the operator allowlisted it (SANDBOX_IMAGE_ALLOWLIST, see
+      // cube/image-allowlist.mjs) — unset = refused, which is what every
+      // caller that never sent an image already had. Checked here, before any
+      // pool work, so a refused request never reuses or starts anything.
+      let imageOverride = null;
+      if (image != null && image !== "") {
+        if (machineTarget) {
+          throw new SandboxError("bad_request", "image cannot be combined with machine: a per-sandbox image only applies to cloud sandboxes", 400);
+        }
+        imageOverride = authorizeImageOverride(image, { context: { userId: user_id || null, sessionId: session_id || null } })?.ref ?? null;
+      }
       const { entry, fromPool, reconnect } = await allocateSandbox({
         userId: user_id,
         machine: machineTarget,
@@ -741,7 +754,7 @@ const routes = [
         callerCap,
         endUserId: end_user_id || null,
         sessionId: session_id,
-        image,
+        image: imageOverride,
         resourceQuota,
         ttlSec: ttl_seconds,
         idleTimeoutSec: idle_timeout_sec,
@@ -753,17 +766,8 @@ const routes = [
         // billing aggregation) — stub backend ignores these.
         metadata: metadata && typeof metadata === "object" ? metadata : null
       });
-      // The git baseline is a cloud-sandbox ritual; on an Rabi Local machine it
-      // would be a `git add`/`commit` in the user's folder — a write that
-      // needs approval, and nothing the user asked for.
-      if (!reconnect && entry.machineKind !== "local") {
-        try { await captureBaseline(entry.sandboxId); } catch (err) { log("warn", "baseline.capture_failed", { sandboxId: entry.sandboxId, message: err?.message }); }
-        // (Removed: hydrateSandboxFromUser + startPeriodicSync. A user-mode
-        // workspace is a weed-mount FUSE view of the S3 store — the container
-        // sees every durable file the instant it mounts, with no S3→sandbox
-        // hydrate to run and no periodic sandbox→S3 flush to schedule. See
-        // docs/plan-remove-stub-subsystem.md.)
-      }
+      // Allocation only attaches the workspace. A file inventory belongs to
+      // the file panel or the first operation that needs a pre-write baseline.
       writeJson(res, 200, {
         sandbox_id: entry.sandboxId,
         workspace_id: entry.workspaceId,
@@ -836,6 +840,7 @@ const routes = [
         throw new SandboxError("bad_request", "command is required", 400);
       }
       const backend = getBackend(sandboxId);
+      await prepareArtifactBaseline(sandboxId);
       const handle = await backend.spawnLongLivedProcess(sandboxId, {
         command,
         args: Array.isArray(args) ? args : [],
@@ -955,6 +960,7 @@ const routes = [
     handler: async (req, res, ctx) => {
       const body = await readJsonBody(req);
       const backend = getBackend(ctx.params.id);
+      await prepareArtifactBaseline(ctx.params.id);
       const out = await openSandboxTerminal({
         sandboxId: ctx.params.id,
         backend,
@@ -1050,6 +1056,7 @@ const routes = [
     method: "POST",
     pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/upload\/?$/,
     handler: async (req, res, ctx) => {
+      await prepareArtifactBaseline(ctx.params.id);
       const result = await handleUpload({ sandboxId: ctx.params.id, req, url: ctx.url });
       writeJson(res, 200, result, ctx.requestId);
     }
@@ -1078,6 +1085,7 @@ const routes = [
     handler: async (req, res, ctx) => {
       const body = await readJsonBody(req);
       const backend = getBackend(ctx.params.id);
+      await prepareArtifactBaseline(ctx.params.id);
       const result = await processBatchWrite({ sandboxId: ctx.params.id, body, backend });
       writeJson(res, 200, result, ctx.requestId);
     }
@@ -1262,7 +1270,7 @@ const routes = [
       // (the file the agent just bash-created shows up) instead of the stale
       // index. stub mode keeps the manifest as its source of truth.
       const manifest = liveWorkspaceMode()
-        ? await listWorkspaceManifest(owner)
+        ? await listWorkspaceManifest(owner, { fresh: ctx.url.searchParams.get("reuse") !== "1" })
         : await loadManifest(owner);
       writeJson(res, 200, {
         user_id: userId,
@@ -1749,7 +1757,6 @@ const routes = [
     handler: async (req, res, ctx) => {
       const body = await readJsonBody(req).catch(() => ({}));
       const keepWorkspace = body?.keep_workspace === true;
-      clearBaseline(ctx.params.id);
       await releaseSandbox(ctx.params.id, { keepWorkspace, destroy: true });
       writeJson(res, 200, { released: true, sandbox_id: ctx.params.id }, ctx.requestId);
     }

@@ -36,6 +36,7 @@ import { webAccessEnabled } from "../shared/web-access.mjs";
 import { config, sanitizeDockerRuntime } from "../config.mjs";
 import { resourceDefaults, storageSizeGbFor } from "../pool/policy.mjs";
 import { applyS3CredentialPolicy, isS3CredentialOmitMode } from "./s3-credentials.mjs";
+import { authorizeImageOverride, currentImageAllowlist, matchImageAllowlist, OVERRIDE_DEFAULT_USER } from "./image-allowlist.mjs";
 import { legacyPrefix, resolveTenantStore } from "../workspace/tenant-store.mjs";
 import {
   WORKSPACE_MOUNT_HOST,
@@ -484,8 +485,10 @@ export function buildDockerRunArgs({
   groupAdd = [],
   // Which deployment this sandbox belongs to (resolveSandboxInstance).
   instance = resolveSandboxInstance(),
-  // `uid:gid` to run as, or null for the image's own USER. Set only for the s3
-  // mount driver, where the sandbox must own its files (DEFAULT_S3_MOUNT_UID).
+  // `--user` for the container: numeric `uid[:gid]`, or null (the default) for
+  // the image's own USER (for the deployment image, uid 1000). Set for the s3
+  // mount driver, where the sandbox must own its files (DEFAULT_S3_MOUNT_UID),
+  // and for per-request images (image-allowlist.mjs). Anything else is refused.
   user = null,
 }) {
   const args = [
@@ -531,6 +534,12 @@ export function buildDockerRunArgs({
   const dockerRuntime = sanitizeDockerRuntime(runtime);
   if (dockerRuntime) args.push(`--runtime=${dockerRuntime}`);
   if (name) args.push("--name", name);
+  if (user != null) {
+    if (!/^\d{1,10}(?::\d{1,10})?$/.test(String(user))) {
+      throw new SandboxError("bad_request", "sandbox user must be a numeric uid[:gid]", 400);
+    }
+    args.push("--user", String(user));
+  }
   for (const [k, v] of Object.entries(labels)) {
     if (v != null && v !== "") args.push("--label", `unieai.${k}=${String(v)}`);
   }
@@ -571,7 +580,6 @@ export function buildDockerRunArgs({
   // 工作區群組。沙盒要**以群組**讀寫它們，所以容器加入那個 gid —— 用數字，映像裡
   // 不需要有這個群組。docker exec（bash 工具、終端機、快照）沿用容器的附加群組。
   for (const gid of groupAdd) args.push("--group-add", String(gid));
-  if (user) args.push("--user", user);
   for (const bind of binds) args.push("-v", bind);
   if (entrypoint) args.push("--entrypoint", entrypoint);
   if (cpus) args.push("--cpus", String(cpus));
@@ -988,6 +996,13 @@ export function planAdoption(inspect, {
   //                       the per-request override refs (unieai.image-override).
   //                       A ref missing here is unverifiable, like currentImageId.
   overrideImageIds = null,
+  //   · overrideAllowed — (ref) → allowlist entry | null (image-allowlist.mjs).
+  //                       null = don't check (the pure function on a bare
+  //                       inspect). The docker backend always passes it, so an
+  //                       override that is no longer allowlisted — or whose
+  //                       entry no longer lets it keep the image's own user —
+  //                       is reaped on restart rather than handed back.
+  overrideAllowed = null,
 } = {}) {
   const no = (reason, extra = {}) => ({ ok: false, reason, ...extra });
   const labels = inspect?.Config?.Labels || {};
@@ -1018,6 +1033,13 @@ export function planAdoption(inspect, {
   const isRecordedOverride = overrideImage !== "" && overrideImage === imageName;
   if (Array.isArray(allowedImages) && allowedImages.length && !allowedImages.includes(imageName) && !isRecordedOverride) {
     return no("image_not_allowed");
+  }
+  if (isRecordedOverride && typeof overrideAllowed === "function") {
+    const entry = overrideAllowed(overrideImage);
+    if (!entry) return no("image_override_not_allowed");
+    if (!entry.imageUser && String(inspect?.Config?.User || "") !== OVERRIDE_DEFAULT_USER) {
+      return no("image_override_user_mismatch");
+    }
   }
   if (requireCurrentImage) {
     // An override sandbox is judged against what ITS ref points at now, not
@@ -1122,6 +1144,9 @@ export function planAdoption(inspect, {
       networkPolicy,
       resourceQuota,
       image: inspect?.Config?.Image || null,
+      // The per-request image this container was created with (null = the
+      // deployment image). The pool keys the owner's singleton slot on it.
+      imageOverride: isRecordedOverride ? overrideImage : null,
       bucket,
       subpath,
       limits: {
@@ -1338,8 +1363,12 @@ export function createDockerClient({
       // carries. Other backends ignore them.
       idleTimeoutSec, metadata,
     } = {}) {
-      // Refused (400) before anything is started; see validateImageOverride.
-      const imageOverride = validateImageOverride(requestedImage);
+      // Refused before anything is started: a malformed ref is a 400
+      // (validateImageOverride), one the operator has not allowlisted a 403
+      // (image-allowlist.mjs). The route checks the same thing first; this is
+      // the argv's own exit, so no other path can skip it.
+      const authorized = authorizeImageOverride(requestedImage, { context: { userId: userId || null, sessionId: sessionId || null } });
+      const imageOverride = authorized?.ref ?? null;
       const { bucket, subpath } = resolveWorkspaceLocation({
         workspaceMountPath, workspaceMode, workspaceOwner,
       });
@@ -1446,8 +1475,14 @@ export function createDockerClient({
         // The s3 mount shows every file as one uid; the sandbox has to be it or
         // it cannot chmod (and git cannot work). Primary group = the workspace
         // group, never the image's default: a uid with no passwd entry would
-        // otherwise run with gid 0.
-        user: hostMountMode && hostMount?.sandboxUid ? `${hostMount.sandboxUid}:${workspaceGid || hostMount.sandboxUid}` : null,
+        // otherwise run with gid 0. This wins over an image override's user: a
+        // sandbox that does not own its files cannot write them.
+        // Otherwise the deployment image runs as its own USER (uid 1000), exactly
+        // as before, and an override as 1000:1000 unless its allowlist entry says
+        // user=image.
+        user: hostMountMode && hostMount?.sandboxUid
+          ? `${hostMount.sandboxUid}:${workspaceGid || hostMount.sandboxUid}`
+          : (authorized ? authorized.runAsUser : null),
         fuseFlags: !hostMountMode,
         binds: [...officialHomeMount(userId, workspaceOwner), ...(hostMountMode
           ? [
@@ -1804,6 +1839,7 @@ export function createDockerClient({
         allowedImages: [image],
         currentImageId,
         requireCurrentImage,
+        overrideAllowed: (ref) => matchImageAllowlist(ref, currentImageAllowlist().entries),
       };
       try {
         // -a: also list exited/dead remnants (a --rm that lost a race), which

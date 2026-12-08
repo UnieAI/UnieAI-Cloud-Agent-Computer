@@ -18,6 +18,7 @@
  */
 
 import { log } from "./log.mjs";
+import { invalidateWorkspaceScan } from "../workspace/userStore.mjs";
 
 const WEBHOOK_URL = (process.env.WORKSPACE_EVENTS_WEBHOOK_URL || "").replace(/\/+$/, "");
 const TOKEN = process.env.SANDBOX_INTERNAL_TOKEN || "";
@@ -70,9 +71,10 @@ async function flush(key) {
  * way. No-op when WORKSPACE_EVENTS_WEBHOOK_URL is unset.
  */
 export function notifyWorkspaceChange({ owner, userId, path = "", op = "write" }) {
-  if (!WEBHOOK_URL) return;
   const key = channelOwner(owner);
   if (!key) return;
+  invalidateWorkspaceScan(key);
+  if (!WEBHOOK_URL) return;
   let q = pending.get(key);
   if (!q) {
     q = { timer: null, byUser: userId || null, events: new Map() };

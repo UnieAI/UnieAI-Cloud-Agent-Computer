@@ -71,10 +71,13 @@ const byUser = new Map();
  * 以前兩者是不同的 key，用後者去查永遠查不到 —— `/v1/users/:id/workspace/sync`
  * 因此對每一個個人工作區都說 no_live_sandbox（2026-09-26 UAT B1，D2 查到的）。
  */
-function ownerSlotOf(userId, owner) {
+function ownerSlotOf(userId, owner, imageOverride = null) {
   const personal = `user:${userId || ""}`;
   const normalized = !owner || owner === userId ? personal : owner;
-  return `${userId || ""}::${normalized}`;
+  // 指定了映像（基準測試的題目映像，cube/image-allowlist.mjs）的沙盒是同一個擁有者底下**另一個** slot：
+  // 以前 reuse 只看擁有者，要求題目映像時會默默拿到那個人現有的標準沙盒。沒指定映像＝跟以前一模一樣的 key。
+  const base = `${userId || ""}::${normalized}`;
+  return imageOverride ? `${base}::image:${imageOverride}` : base;
 }
 // userId -> Promise (in-flight allocation for that user). Layer-2 audit H
 // fix: byUser.has() and byUser.set() are separated by an await chain
@@ -201,7 +204,7 @@ function backgroundBusy(entry, now) {
 }
 
 function makeEntry({
-  sandboxId, workspaceId, userId, endUserId, sessionId, image,
+  sandboxId, workspaceId, userId, endUserId, sessionId, image, imageOverride,
   resourceQuota, networkPolicy, ttlSec, idleTimeoutSec, metadata, workspaceDir,
   workspaceMode, workspaceMountPath, workspaceOwner
 }) {
@@ -219,6 +222,9 @@ function makeEntry({
     endUserId: endUserId || null,
     sessionId: sessionId || null,
     image: image || null,
+    // The per-request image (null = the deployment image). Part of the reuse
+    // key: a sandbox is only handed back to a request for the same image.
+    imageOverride: imageOverride || null,
     resourceQuota: resourceQuota || null,
     networkPolicy: networkPolicy || "egress_deny",
     idleTimeoutSec: effectiveIdleSec,
@@ -499,6 +505,8 @@ export async function allocateSandbox(params = {}) {
   // group's S3 prefix. Allocs for different slots (or anonymous) don't contend.
   // Session-level reuse below short-circuits before the lock's critical work.
   if (!userId) return _allocateSandboxInner(params);
+  // Deliberately WITHOUT the image: a task-image sandbox and the standard one
+  // mount the same owner workspace, so their allocations stay serialised.
   const lockKey = ownerSlotOf(userId, workspaceOwner);
   const prev = _allocLocks.get(lockKey) || Promise.resolve();
   const next = prev.catch(() => {}).then(() => _allocateSandboxInner(params));
@@ -561,7 +569,10 @@ async function _allocateSandboxInner(params = {}) {
   const requestedMode = workspaceMode === "user" && userId ? "user" : "ephemeral";
   // The singleton slot for this (user, owner). Personal → user:<id>; a shared
   // project → group:<gid>. Distinct slots ⇒ distinct sandboxes.
-  const ownerSlot = ownerSlotOf(userId, workspaceOwner);
+  // A per-request image gets its own slot (and the reuse paths below also
+  // compare it): the route already authorised it (cube/image-allowlist.mjs).
+  const wantImage = !machine && typeof image === "string" && image ? image : null;
+  const ownerSlot = ownerSlotOf(userId, workspaceOwner, wantImage);
 
   // A sandbox is bound to ONE machine for its whole life (cube/index.mjs
   // bindSandboxBackend). Reusing it for a different machine — the user
@@ -585,7 +596,8 @@ async function _allocateSandboxInner(params = {}) {
   // never handed a sandbox on a runtime it did not ask for.
   const sameTarget = (existing) =>
     (existing?.machineId || null) === wantMachine && (existing?.machineRoot ?? "") === wantRoot
-    && (machine ? true : acceptedRuntimes.has(existing?.runtime || defaultRuntimeName()));
+    && (machine ? true : acceptedRuntimes.has(existing?.runtime || defaultRuntimeName()))
+    && (existing?.imageOverride || null) === wantImage;
 
   // 2026-11-12 驗收：釋放中的沙盒不能再交出去。releaseSandboxBody 在把它從 active／bySession／byUser
   // 拿掉之前，會先 await 收終端機、收本機代理 —— 那段時間裡進來的 allocate 以前會拿到它（reconnect:true），
@@ -605,7 +617,7 @@ async function _allocateSandboxInner(params = {}) {
       existing = null;
     }
     if (existing && !sameTarget(existing)) {
-      log("info", "pool.session_target_changed", { sandboxId: existing.sandboxId, sessionId, from: `${existing.machineId}:${existing.machineRoot ?? ""}`, to: `${wantMachine}:${wantRoot}`, runtime: existing.runtime || null, accepted: [...acceptedRuntimes] });
+      log("info", "pool.session_target_changed", { sandboxId: existing.sandboxId, sessionId, from: `${existing.machineId}:${existing.machineRoot ?? ""}`, to: `${wantMachine}:${wantRoot}`, runtime: existing.runtime || null, accepted: [...acceptedRuntimes], fromImage: existing.imageOverride || null, toImage: wantImage });
       bySession.delete(sessionId);
     } else if (existing) {
       existing.lastActivityAt = nowMs();
@@ -831,7 +843,7 @@ async function _allocateSandboxInner(params = {}) {
         }
         backend = machine ? backendForMachine(machine) : backendForRuntime(runtime);
         created = await backend.createSandbox({
-          userId, sessionId, image, resourceQuota, ttlSec, networkPolicy,
+          userId, sessionId, image: wantImage, resourceQuota, ttlSec, networkPolicy,
           // Recorded on the container (docker labels) so a restarted process can
           // adopt it with the caller's own idle window. Other backends ignore it.
           idleTimeoutSec,
@@ -876,7 +888,8 @@ async function _allocateSandboxInner(params = {}) {
     userId,
     endUserId,
     sessionId,
-    image,
+    image: wantImage,
+    imageOverride: wantImage,
     resourceQuota,
     networkPolicy,
     ttlSec,
@@ -1086,6 +1099,7 @@ export function registerAdoptedSandbox(record, backend, { now = nowMs() } = {}) 
     endUserId: record.endUserId,
     sessionId: record.sessionId,
     image: record.image,
+    imageOverride: record.imageOverride || null,
     resourceQuota: record.resourceQuota,
     networkPolicy: record.networkPolicy,
     ttlSec: record.ttlSec,
@@ -1131,7 +1145,7 @@ export function registerAdoptedSandbox(record, backend, { now = nowMs() } = {}) 
     if (!holder || !active.has(holder)) { bySession.set(entry.sessionId, entry.sandboxId); mappedSession = true; }
   }
   if (entry.workspaceMode === "user" && entry.userId) {
-    const slot = ownerSlotOf(entry.userId, entry.workspaceOwner);
+    const slot = ownerSlotOf(entry.userId, entry.workspaceOwner, entry.imageOverride);
     const holder = byUser.get(slot);
     if (!holder || !active.has(holder)) { byUser.set(slot, entry.sandboxId); mappedSlot = true; }
   }
@@ -1435,7 +1449,7 @@ async function releaseSandboxImpl(sandboxId, { keepWorkspace = false, destroy = 
     sandboxId,
     sessionId: entry.sessionId || null,
     userId: entry.userId || null,
-    ownerSlot: entry.workspaceMode === "user" && entry.userId ? ownerSlotOf(entry.userId, entry.workspaceOwner) : null,
+    ownerSlot: entry.workspaceMode === "user" && entry.userId ? ownerSlotOf(entry.userId, entry.workspaceOwner, entry.imageOverride) : null,
     machineKind: entry.machineKind || null,
     runtime: entry.runtime || null,
     since: nowMs(),
@@ -1496,7 +1510,7 @@ async function releaseSandboxBody(sandboxId, entry, { keepWorkspace = false, des
     bySession.delete(entry.sessionId);
   }
   if (entry.userId) {
-    const slot = ownerSlotOf(entry.userId, entry.workspaceOwner);
+    const slot = ownerSlotOf(entry.userId, entry.workspaceOwner, entry.imageOverride);
     if (byUser.get(slot) === sandboxId) byUser.delete(slot);
   }
   // Kill long-lived processes (stdio MCP servers, hook daemons) before the

@@ -208,6 +208,7 @@ a separate change, not something to do on the side.
 | An exception before the handler's try (auth, the door) ended the response with no status: an EMPTY 200 | The server's catch writes a 500 error payload with the request id when no header was sent | `shared/callers-boot.test.mjs` |
 | With the dynamic CPU switch on, the tuner could lend a sandbox 2 × its base, past its caller's `per_sandbox.cpus` | The tuner takes a per-sandbox ceiling (`cpuCeilingFor`, from the namespace, so adopted sandboxes keep it) | `pool/cpu-tuner.test.mjs` |
 | `node --test <directory>` on Node 24 answered "Cannot find module": Node 24 takes files or globs, not a directory | Pass the files, or a quoted glob (`'…/cube/*.test.mjs'`) | this file |
+| The 2026-12-08 sync: both sides had added a `user` parameter to `buildDockerRunArgs` (CAC: the s3 mount uid; copilot-v2: an image override's user), each with its own `--user` push. The parameter conflicted, the two pushes merged silently, and docker takes the last flag | After a sync, every flag the merged `buildDockerRunArgs` pushes is pushed once; with the s3 driver the mount uid wins | `cube/host-mount-s3.test.mjs` ("one --user …") |
 
 ## Working on the shared machine
 

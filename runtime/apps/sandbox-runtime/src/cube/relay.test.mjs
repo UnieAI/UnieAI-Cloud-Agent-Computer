@@ -421,6 +421,42 @@ test("工作區外面的絕對路徑不會因此變成通行證", async () => {
   assert.equal(reg.calls.at(-1).args.cwd, "/home/alice/work/home/alice/workshop", "界外的路徑要照舊被收進工作區，由 daemon 再判一次");
 });
 
+test("Windows absolute cwd reaches the local agent once, and relative paths still work", async () => {
+  const reg = fakeRegistry({
+    agentSession: ({ onEvent }) => {
+      onEvent({ agent: { note: "started" } });
+      return { ok: true, output: {} };
+    },
+  });
+  const client = createRelayClient({ ...reg, supportsOp: () => true, daemonVersion: () => "0.2.77" });
+  const { sandboxId } = await client.createSandbox({ machine: { ...machine, root: "C:\\Work\\My Project" } });
+  const cwd = "C:/Work/My Project";
+  await client.openAgentSession(sandboxId, { cwd, approval: "test-ticket" });
+  const launch = reg.calls.find((call) => call.op === "agentSession");
+  assert.equal(launch.args.cwd, cwd);
+  assert.equal(launch.approval, "test-ticket");
+
+  for (const input of ["reports", "C:\\Work\\My Project\\reports"]) {
+    await collect(await client.execProcess(sandboxId, { command: "pwd", cwd: input }));
+    assert.equal(reg.calls.at(-1).args.cwd, cwd + "/reports");
+  }
+
+  for (const outside of ["D:/Work/My Project", "C:/Work/My Project-other", "C:/Work/My Project/../Other"]) {
+    await assert.rejects(() => client.openAgentSession(sandboxId, { cwd: outside }), (e) => e.code === "workspace_escape" && e.status === 400);
+  }
+  assert.equal(reg.calls.filter((call) => call.op === "agentSession").length, 1);
+});
+
+test("Windows drive-root cwd keeps its slash", async () => {
+  const reg = fakeRegistry({});
+  const client = createRelayClient(reg);
+  const { sandboxId } = await client.createSandbox({ machine: { ...machine, root: "C:\\" } });
+  await collect(await client.execProcess(sandboxId, { command: "pwd", cwd: "C:/" }));
+  assert.equal(reg.calls.at(-1).args.cwd, "C:/");
+  await collect(await client.execProcess(sandboxId, { command: "pwd", cwd: "reports" }));
+  assert.equal(reg.calls.at(-1).args.cwd, "C:/reports");
+});
+
 // daemon 0.2.19：readFile 收 offset/length 一頁一頁回。整檔讀的呼叫端（下載、
 // artifact 保存）照樣拿到整個檔案，只是分頁拿 —— 不再撞 4 MB 的拒絕。
 test("readFile pages through a new daemon and joins the pages; an old daemon's single answer is the whole file", async () => {
