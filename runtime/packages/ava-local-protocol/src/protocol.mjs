@@ -140,6 +140,8 @@ export const OPS = Object.freeze([
   "agentSession", "agentSessionInput", "agentSessionClose",
   // 這台機器、這個模式的本機代理會掛哪些 DSH 外掛（唯讀，不需要核准票）。
   "pluginInventory",
+  // 瀏覽器電腦才有（app 的 lib/browser-vm/tool-host.ts）：把 VM 的 /workspace 推到雲端工作區、回報還剩幾個。不需要核准票。
+  "syncFlush",
   "nativeHarness",
   // DSH management over the paired relay. Writes require exact MCP-style approval.
   "pluginManage",

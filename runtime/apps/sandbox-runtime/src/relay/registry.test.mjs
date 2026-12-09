@@ -210,6 +210,29 @@ test("沒有輸出串流的呼叫不必等 —— 檔案操作照舊立刻結算
   assert.ok(Date.now() - started < 100, `檔案操作被寬限窗拖慢了：${Date.now() - started}ms`);
 });
 
+test("瀏覽器電腦（hello 帶 browserVm）不等輸出窗：它的 daemon 依序送，結果不會超車；其他機器照舊等", async () => {
+  _resetForTest();
+  const settledWithin = async (p, ms) => Promise.race([p.then(() => true), new Promise((r) => setTimeout(() => r(false), ms))]);
+  const { conn, sent } = connect("m-bvm");
+  setMachineInfo(conn, { platform: "linux", browserVm: true }, ["exec"]);
+  const seen = [];
+  const p = invoke({ machineId: "m-bvm", op: "exec", args: { command: "true" }, timeoutMs: 5000, onEvent: (ev) => seen.push(ev) });
+  const id = sent.at(-1).id;
+  resolveInvocation({ machineId: "m-bvm", id, ok: true, partial: true, output: { stream: "stdout", data: "ok\n" } });
+  resolveInvocation({ machineId: "m-bvm", id, ok: true, output: { exit: { code: 0 } } });
+  assert.equal(await settledWithin(p, 40), true, "瀏覽器電腦的指令還在等 120 ms 的輸出窗");
+  assert.deepEqual(await p, { ok: true, output: { exit: { code: 0 } } });
+  assert.deepEqual(seen, [{ stream: "stdout", data: "ok\n" }]);
+
+  // 沒有 browserVm 的機器（Rabi Local）：照舊等那個窗（結果可能超車）。
+  const local = connect("m-local");
+  setMachineInfo(local.conn, { platform: "darwin" }, ["exec"]);
+  const q = invoke({ machineId: "m-local", op: "exec", args: { command: "true" }, timeoutMs: 5000, onEvent: () => {} });
+  resolveInvocation({ machineId: "m-local", id: local.sent.at(-1).id, ok: true, output: { exit: { code: 0 } } });
+  assert.equal(await settledWithin(q, 40), false, "Rabi Local 的指令不該跳過輸出窗");
+  await q;
+});
+
 test("窗關了之後才到的輸出：丟掉，但要留下痕跡", async () => {
   _resetForTest();
   const { sent } = connect("m-toolate");
