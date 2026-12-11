@@ -27,6 +27,7 @@ import { log } from "../shared/log.mjs";
 import { writeSseEvent, writeSseHeartbeat, writeSseHeaders, closeSse } from "../shared/sse.mjs";
 import { touchActivity } from "../pool/manager.mjs";
 import { SandboxError } from "../shared/error.mjs";
+import { chunkDecoder } from "./utf8-chunks.mjs";
 
 /** @type {Map<string, ProcessEntry>} keyed by `${sandboxId}:${processHandle}` */
 const processes = new Map();
@@ -165,13 +166,24 @@ export function registerLongLivedProcess({ sandboxId, handle, command, args }) {
     try { touchActivity(sandboxId); } catch { /* sandbox may have been released */ }
   };
 
+  // One decoder per stream, as in exec/streams.mjs (exec/utf8-chunks.mjs).
+  const outText = chunkDecoder();
+  const errText = chunkDecoder();
   handle.on("stdout", (chunk) => {
-    emit("stdout", { data: Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk) });
+    const data = outText.write(chunk);
+    if (data) emit("stdout", { data });
   });
   handle.on("stderr", (chunk) => {
-    emit("stderr", { data: Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk) });
+    const data = errText.write(chunk);
+    if (data) emit("stderr", { data });
   });
   handle.on("exit", (info = {}) => {
+    if (entry.status === "running") {
+      const outTail = outText.end();
+      if (outTail) emit("stdout", { data: outTail });
+      const errTail = errText.end();
+      if (errTail) emit("stderr", { data: errTail });
+    }
     finalize(entry, { exitCode: info.code, signal: info.signal, error: info.error });
   });
   handle.on("error", (err) => {

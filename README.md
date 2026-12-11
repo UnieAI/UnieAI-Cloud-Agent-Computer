@@ -139,8 +139,23 @@ each one. The ones you will set:
 | Variable | Purpose |
 | --- | --- |
 | `S3_ENDPOINT` `S3_BUCKET` `S3_ACCESS_KEY` `S3_SECRET_KEY` `S3_REGION` `S3_FORCE_PATH_STYLE` | The object store. Required; there is no local-directory mode. |
-| `CAC_CALLERS` | JSON list of callers, `[{"id","namespace","key_sha256"}]`. Only key hashes are stored. |
+| `CAC_CALLERS` | JSON list of callers: `id`, `namespace`, `key_sha256` (or `keys: [{ sha256, label, expires_at }]` for rotation), optional `limits: { max_sandboxes, per_sandbox: { cpus, memory_mb } }`, `runtimes`, `webhook: { url, secret_env }`. Only key hashes and secret variable NAMES are stored. Validated strictly at boot. See [docs/integrating.md](docs/integrating.md). |
+| `CAC_WEBHOOK_SECRET_*` | Whatever variables your callers' `secret_env` name: the webhook signing secrets (≥ 16 characters). |
+| `CAC_WEBHOOK_ALLOW_HTTP` | `1` allows `http://` webhooks, and only to loopback/private IP addresses. Default: https only. |
 | `SANDBOX_INTERNAL_TOKEN` | Operator token (see below). Leave empty if you do not need operator routes. |
+| `SANDBOX_INSTANCE` | This deployment's name on a shared dockerd (compose: the project name, default `cac`). Rabi's in-tree runtime used `copilot-v2`: set that when taking over its sandboxes. |
+| `SANDBOX_LIFECYCLE_CALLBACK_URL` | Lifecycle events of the legacy caller's sandboxes (copilot-v2). Namespaced callers use their own `webhook`. |
+| `CAC_BUILD_ID` | Reported as `build` by `/healthz` and `/v1/capabilities`. |
+| `EGRESS_PROXY_ENABLED` | `on`/`off` (default `off`): the Wisp egress proxy for browser-hosted VMs ([docs/integrating.md §8](docs/integrating.md)). |
+| `EGRESS_PROXY_PUBLIC_URL` | Required when on: the `wss://…/v1/egress/wisp/` URL browsers connect to (path ends in `/`). Returned with every ticket. |
+| `EGRESS_TICKET_SECRET` | Required when on, ≥ 32 characters, its own key (must differ from `SANDBOX_INTERNAL_TOKEN`, `SANDBOX_JWT_SECRET`, `SANDBOX_IDENTITY_SECRET`). Signs the one-use tickets; never leaves CAC. |
+| `EGRESS_PROXY_ALLOWED_ORIGINS` | Comma-separated exact origins (`https://app.example`) allowed to open the WebSocket, or `*`. Empty (default): no browser may; clients without `Origin` still can with a ticket, unless the ticket was minted with `origin` (then exactly that Origin is required). |
+| `EGRESS_TICKET_TTL_SEC` `EGRESS_TICKET_MAX_TTL_SEC` | Seconds a ticket may wait to be used: default 60, at most 300 by default. |
+| `EGRESS_PROXY_MAX_SESSION_SEC` `EGRESS_PROXY_IDLE_TIMEOUT_SEC` `EGRESS_PROXY_CONNECT_TIMEOUT_SEC` | Per session: lifetime 3600 (also a reusable ticket's whole life, from its issue), idle 300; per stream: connect (incl. DNS) 10. |
+| `EGRESS_PROXY_MAX_STREAMS` `EGRESS_PROXY_MAX_BYTES_UP` `EGRESS_PROXY_MAX_BYTES_DOWN` | Per session: 64 streams, 1 GiB up, 4 GiB down. A ticket may only lower these. |
+| `EGRESS_PROXY_MAX_SESSIONS_PER_USER` `EGRESS_PROXY_MAX_SESSIONS` | Open sessions: 4 per user (per caller namespace), 256 in total. |
+| `EGRESS_PROXY_STREAM_BUFFER_PACKETS` `EGRESS_PROXY_MAX_MESSAGE_BYTES` | Wisp credit per stream (32 packets); largest WebSocket message (131072, at least 65541). |
+| `EGRESS_PROXY_DENY_CIDRS` `EGRESS_PROXY_DENY_PORTS` | Extra IPv4 CIDRs to refuse (on top of the built-in private/reserved list); ports to refuse (default `25`; empty = none). |
 | `SANDBOX_DOCKER_IMAGE` | The template image every sandbox runs. |
 | `SANDBOX_HOST_MOUNT_S3_UID` | The uid sandboxes run as, which owns `/workspace` (default `2468`). No host account may have it; never `0`. |
 | `SANDBOX_DEFAULT_MEMORY_MB` `SANDBOX_DEFAULT_CPUS` | Per-sandbox limits. |
@@ -150,11 +165,17 @@ each one. The ones you will set:
 ## API
 
 Every call carries `Authorization: Bearer <caller key>`; user-scoped calls also
-send `x-sandbox-user-id`. Streams are Server-Sent Events.
+send `x-sandbox-user-id`. Streams are Server-Sent Events. The API is versioned
+as a contract ("major.minor", now **1.2**); the full route list with who may call
+each route is generated into [`contract/routes.json`](contract/routes.json), and
+[`docs/integrating.md`](docs/integrating.md) is the guide for a new caller. A
+server-side client lives in `runtime/packages/cac-client` (`@unieai/cac-client`).
 
 | Area | Routes |
 | --- | --- |
-| Sandboxes | `POST /v1/sandboxes` · `GET /v1/sandboxes` · `DELETE /v1/sandboxes/{id}` · `GET /v1/sessions/{sessionId}/sandbox` · `GET /v1/users/{userId}/sandbox` |
+| Service | `GET /v1/capabilities` (service, contract, this caller's id, limits, runtimes, features, `egress_proxy`) |
+| Egress proxy | `POST /v1/egress/tickets` · `DELETE /v1/egress/tickets/{jti}` · `GET /v1/egress/wisp/` (WebSocket, Wisp v1; the ticket is the credential) |
+| Sandboxes | `POST /v1/sandboxes` (optional `runtime`, `runtime_fallback`) · `GET /v1/sandboxes` · `DELETE /v1/sandboxes/{id}` · `POST …/{id}/touch` · `GET /v1/sessions/{sessionId}/sandbox` · `GET /v1/users/{userId}/sandbox` |
 | Exec | `POST /v1/sandboxes/{id}/exec` · `GET …/exec/{execId}/stream` · `DELETE …/exec/{execId}` |
 | Terminals | `POST /v1/sandboxes/{id}/terminals` · `GET …/terminals` · `GET …/terminals/{tid}/stream` · `POST …/terminals/{tid}/{input,resize,signal}` · `DELETE …/terminals/{tid}` |
 | Processes | `POST /v1/sandboxes/{id}/processes` · `GET …/processes` · `GET …/processes/{handle}/attach` · `POST …/processes/{handle}/stdin` · `DELETE …/processes/{handle}` |
@@ -166,7 +187,8 @@ send `x-sandbox-user-id`. Streams are Server-Sent Events.
 **Operator routes** accept only `SANDBOX_INTERNAL_TOKEN`, never a caller key:
 `GET /v1/sandboxes/stream` (all tenants' events), `GET`/`POST /v1/pool/policy`,
 `POST /v1/workspace-quota/limits`, `POST /v1/ssh/check`, and the machine relay
-under `/v1/relay/*`. `GET /healthz` and `GET /metrics` need no token.
+under `/v1/relay/*`. `GET /healthz` and `GET /metrics` need no token;
+`/metrics` adds its per-caller series only when called with the operator token.
 
 ## Security model
 
@@ -174,7 +196,8 @@ under `/v1/relay/*`. `GET /healthz` and `GET /metrics` need no token.
   sessions and workspace owners are prefixed with it, so callers cannot address
   each other's sandboxes or files even when ids collide. Ownership is always
   enforced for namespaced callers, and they cannot set host paths or machine
-  routing.
+  routing. Each caller has its own limits, and its sandboxes' lifecycle events
+  go only to its own signed webhook.
 - **Sandboxes hold no secrets.** CAC mounts the workspace and binds it in; the
   sandbox never sees S3 credentials and has no network route to the store.
 - **Sandboxes are unprivileged.** A dedicated non-root uid (2468), memory and CPU
@@ -190,8 +213,16 @@ under `/v1/relay/*`. `GET /healthz` and `GET /metrics` need no token.
 
 ## Operating it
 
-- **Health:** `GET /healthz`. **Metrics:** `GET /metrics` (Prometheus text;
-  currently `sandbox_active_total`).
+- **Health:** `GET /healthz` (also `version`, `contract`, `build`). **Metrics:**
+  `GET /metrics` (Prometheus text): `sandbox_active_total` for anyone; with the
+  operator token also `sandbox_active{caller,runtime}` and
+  `sandbox_allocations_total{caller,runtime,outcome}`. Label values are
+  configured caller ids (`legacy` for the shared token) and runtime names, never
+  a user or session.
+- **Callers' limits:** `limits.max_sandboxes` (refused `503 pool_exhausted`,
+  `reason: caller_cap`) and `limits.per_sandbox` in `CAC_CALLERS`.
+- **Shared dockerd:** at boot CAC logs one `sandbox.foreign_instance_sandboxes`
+  warning when the daemon runs sandboxes of other instances; it never touches them.
 - **Shutdown:** `docker compose down` stops CAC, which first removes its own
   sandboxes and then unmounts their workspaces (20 s grace period).
 - **Logs:** structured JSON on stdout — `docker compose logs cac`.
@@ -227,6 +258,9 @@ alone; point `COPILOT_V2_ROOT` at a Rabi checkout to include them.
 | `runtime/packages/storage-engine` | S3 workspace storage |
 | `runtime/packages/ava-local-protocol` | Relay protocol for machines that dial in |
 | `runtime/packages/shared-types` | Environment loading and shared helpers |
+| `runtime/packages/cac-client` | `@unieai/cac-client`: the server-side SDK for callers |
+| `contract/routes.json` | The route table as a contract (generated by `scripts/export-contract.mjs`) |
+| `docs/` | [Integrating a caller](docs/integrating.md), [architecture](docs/architecture.md) |
 | `docker/` | The service image and a generic sandbox template |
 | `deploy/compose/` | Single-host bundle, with optional bundled SeaweedFS |
 | `scripts/` | Self-check, S3 mount test, bundle smoke test |
@@ -238,6 +272,7 @@ alone; point `COPILOT_V2_ROOT` at a Rabi checkout to include them.
 | P0 | Its own repository | Done |
 | P1 | Per-caller keys and namespaces | Done |
 | P2 | Single-host bundle, bring-your-own S3, storage doctor | Done |
+| — | Shared service for Rabi, infer and Studio: contract 1.1, `/v1/capabilities`, per-caller limits, key rotation, signed per-caller webhooks, runtime seam, client SDK | In review (code and tests; Rabi still runs its in-tree copy, no caller has switched yet) |
 | P3 | Host agent: machines dial in and serve sandboxes | Next |
 | P4 | UnieAI Studio integration (add a machine, billing) | Planned |
 | P5 | Third-party hosts, gVisor isolation | Planned |

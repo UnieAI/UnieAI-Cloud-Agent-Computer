@@ -81,3 +81,18 @@ test("a failing docker update on one sandbox does not stop the others", async ()
   const changes = await runCpuTunePass({ list: () => ["a", "b"], backendOf: () => backend, policy: { dynamicCpu: { enabled: true, minCpus: 0.5 } }, hostCores: 16, loadPerCore: 0.1 });
   assert.deepEqual(changes.map((c) => c.sandboxId), ["b"]);
 });
+
+// Contract 1.1: a namespaced caller's limits.per_sandbox.cpus is a hard ceiling.
+// Without it a quiet host lent a capped sandbox up to 2 × its fixed value.
+test("a caller's per-sandbox cpus is a ceiling the burst never passes", async () => {
+  assert.equal(computeDynamicCpus({ baseCpus: 1, hostCores: 16, loadPerCore: 0.1, liveCount: 2, minCpus: 0.5 }), 2, "precondition: uncapped, it bursts to 2");
+  assert.equal(computeDynamicCpus({ baseCpus: 1, hostCores: 16, loadPerCore: 0.1, liveCount: 2, minCpus: 0.5, maxCpus: 1 }), 1);
+  assert.equal(computeDynamicCpus({ baseCpus: 1, hostCores: 16, loadPerCore: 0.1, liveCount: 2, minCpus: 0.5, maxCpus: null }), 2);
+  _resetCpuTunerForTests();
+  const f = fakeBackend({ capped: 1, free: 1 });
+  await runCpuTunePass({
+    list: () => ["capped", "free"], backendOf: () => f.backend, ceilingOf: (id) => (id === "capped" ? 1 : null),
+    policy: { dynamicCpu: { enabled: true, minCpus: 0.5 } }, hostCores: 16, loadPerCore: 0.1,
+  });
+  assert.deepEqual(f.calls, [["free", 4]], "the uncapped one bursts to 2 × its fixed 2; the capped one stays at its cap of 1");
+});

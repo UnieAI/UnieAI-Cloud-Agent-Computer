@@ -16,6 +16,7 @@
  */
 
 import { log } from "../shared/log.mjs";
+import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 
 import { appendCaptureLog, readManifest, writeManifest } from "./manifest.mjs";
 
@@ -39,15 +40,20 @@ async function quickExec({ backend, sandboxId, command }) {
   }
   let stdout = "";
   let stderr = "";
+  // One stream each, not one decode per chunk (exec/utf8-chunks.mjs).
+  const outText = chunkDecoder();
+  const errText = chunkDecoder();
   return await new Promise((resolve) => {
     handle.on("stdout", (chunk) => {
-      stdout += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      stdout += outText.write(chunk);
     });
     handle.on("stderr", (chunk) => {
-      stderr += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      stderr += errText.write(chunk);
     });
     handle.on("exit", (info = {}) => {
       const code = typeof info.code === "number" ? info.code : -1;
+      stdout += outText.end();
+      stderr += errText.end();
       resolve({ ok: code === 0, stdout, stderr, code });
     });
     handle.on("error", (err) => {

@@ -28,14 +28,16 @@ const round1 = (n) => Math.round(n * 10) / 10;
 
 /**
  * 純函式：這一刻每台沙盒該拿幾核。
- * @param {{ baseCpus:number, hostCores:number, loadPerCore:number|null, liveCount:number, minCpus:number }} p
+ * @param {{ baseCpus:number, hostCores:number, loadPerCore:number|null, liveCount:number, minCpus:number, maxCpus?:number|null }} p
+ * `maxCpus`: a hard ceiling (a namespaced caller's limits.per_sandbox.cpus) the burst never passes.
  * @returns {number|null} null ＝ 不要動（固定值是「不限」、或輸入不合理）
  */
-export function computeDynamicCpus({ baseCpus, hostCores, loadPerCore, liveCount, minCpus }) {
+export function computeDynamicCpus({ baseCpus, hostCores, loadPerCore, liveCount, minCpus, maxCpus = null }) {
   const base = Number(baseCpus);
   const cores = Number(hostCores);
   if (!(base > 0) || !(cores > 0)) return null;
-  const ceiling = Math.max(0.1, Math.min(base * 2, cores));
+  const hard = Number(maxCpus) > 0 ? Number(maxCpus) : Infinity;
+  const ceiling = Math.max(0.1, Math.min(base * 2, cores, hard));
   const floor = Math.min(Math.max(0.1, Number(minCpus) || 0.5), ceiling);
   const clamp = (n) => round1(Math.min(ceiling, Math.max(floor, n)));
   const load = Number(loadPerCore);
@@ -51,11 +53,13 @@ const tuned = new Set();
 
 /**
  * 跑一輪。`list()` 回此刻活著的雲端沙盒 id；`backendOf(id)` 回它的後端（要有 cpuLimits／setCpus）。
+ * `ceilingOf(id)`：這台不可超過的核數（呼叫端的 per_sandbox.cpus；沒有就 null）。
  * 都可以注入，測試不碰 docker。回這一輪改了哪些：[{ sandboxId, from, to }]。
  */
 export async function runCpuTunePass({
   list,
   backendOf,
+  ceilingOf = () => null,
   policy = getPoolPolicy(),
   hostCores = os.cpus().length,
   loadPerCore = readLoadPerCore(),
@@ -71,7 +75,9 @@ export async function runCpuTunePass({
     if (!limits || !(limits.base > 0)) continue;
     let target;
     if (enabled) {
-      target = computeDynamicCpus({ baseCpus: limits.base, hostCores, loadPerCore, liveCount: ids.length, minCpus: policy.dynamicCpu.minCpus });
+      let maxCpus = null;
+      try { maxCpus = ceilingOf(id); } catch { maxCpus = null; }
+      target = computeDynamicCpus({ baseCpus: limits.base, hostCores, loadPerCore, liveCount: ids.length, minCpus: policy.dynamicCpu.minCpus, maxCpus });
     } else {
       if (!tuned.has(id)) continue;
       target = limits.base;
@@ -100,12 +106,12 @@ export function _resetCpuTunerForTests() { tuned.clear(); }
 
 let timer = null;
 let running = false;
-export function startCpuTuner({ list, backendOf, intervalMs = CPU_TUNE_INTERVAL_MS } = {}) {
+export function startCpuTuner({ list, backendOf, ceilingOf, intervalMs = CPU_TUNE_INTERVAL_MS } = {}) {
   if (timer) return;
   timer = setInterval(() => {
     if (running) return;
     running = true;
-    runCpuTunePass({ list, backendOf })
+    runCpuTunePass({ list, backendOf, ceilingOf })
       .catch((err) => log("warn", "pool.cpu_tune_pass_failed", { error: err?.message || String(err) }))
       .finally(() => { running = false; });
   }, intervalMs);

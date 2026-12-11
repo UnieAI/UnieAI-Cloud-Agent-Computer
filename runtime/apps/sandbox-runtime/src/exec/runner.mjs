@@ -14,6 +14,8 @@ import { startBashExec } from "./bash.mjs";
 import { startPythonExec } from "./python.mjs";
 import { startFileOpExec } from "./file_ops.mjs";
 import { officialHarnessHold } from "./official-hold.mjs";
+import { prepareArtifactBaseline } from "../artifacts/persist.mjs";
+import { isReadOnlyCommand } from "../../../../packages/ava-local-protocol/src/shell-policy.mjs";
 
 function clampTimeout(value) {
   const max = Math.max(1000, config.exec.maxMs);
@@ -74,6 +76,11 @@ export async function dispatchExec({ sandboxId, kind, payload = {}, timeoutMs })
   // the snapshot/stub model and, in FUSE, was a no-op at best and a clobber at
   // worst. See docs/plan-remove-stub-subsystem.md.
 
+  const mayWrite = kind === "bash" ? !isReadOnlyCommand(payload.command || "")
+    : ["python", "file_write", "file_edit"].includes(kind);
+  if (mayWrite) {
+    await prepareArtifactBaseline(sandboxId);
+  }
   let handle;
   switch (kind) {
     case "official_harness_hold":

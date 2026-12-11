@@ -111,9 +111,14 @@ test("a tenant that has NOT been isolated still uses the shared bucket at the le
   assert.deepEqual(bucketsFor("PutObjectCommand"), ["shared-bucket"]);
   const put = sent.find((c) => c.op === "PutObjectCommand");
   assert.equal(put.Key, "users/tenant-a/workspace/notes.txt");
-  const list = sent.find((c) => c.op === "ListObjectsV2Command");
-  assert.equal(list.Bucket, "shared-bucket");
-  assert.equal(list.Prefix, "users/tenant-a/workspace/");
+  // Every listing goes to the shared bucket, and one of them is the workspace at
+  // the legacy key. Not necessarily the FIRST call: the platform folder is listed
+  // alongside it, and the workspace walk now goes through the scan cache
+  // (scan-cache.mjs), which starts it a microtask later.
+  const lists = sent.filter((c) => c.op === "ListObjectsV2Command");
+  assert.ok(lists.length > 0, "the manifest listed something");
+  for (const list of lists) assert.equal(list.Bucket, "shared-bucket", list.Prefix);
+  assert.ok(lists.some((l) => l.Prefix === "users/tenant-a/workspace/"), lists.map((l) => l.Prefix).join(", "));
 });
 
 test("the store REFUSES a bare key — the call that used to overwrite another tenant", async () => {

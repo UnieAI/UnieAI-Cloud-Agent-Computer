@@ -58,6 +58,16 @@ const DEFAULT_INVOKE_TIMEOUT_MS = 120_000;
  */
 const OUTPUT_GRACE_MS = Number(process.env.AVA_RELAY_OUTPUT_GRACE_MS || 120);
 
+/**
+ * 這條連線要不要等那個窗。瀏覽器電腦（hello 帶 `browserVm: true`，app 的 lib/browser-vm/server/handlers.ts 寫死的）不用：
+ * 它的 daemon（lib/browser-vm/daemon.ts）每個 invocation 一條佇列，輸出與最後的結果**依序**一個一個 POST、等前一個回應
+ * 才送下一個 —— 結果不可能超車，等的 120 ms 只是每個指令白白多花的時間（`true` 端對端 202 ms 裡的 120）。
+ * 待領的（orphans）沒有 hello 資訊，照舊等。
+ */
+export function outputGraceMs(conn) {
+  return conn?.info?.browserVm === true ? 0 : OUTPUT_GRACE_MS;
+}
+
 /** 窗內又來了輸出就重新計時 —— 但總共不會超過這個上限。 */
 const OUTPUT_GRACE_MAX_MS = Number(process.env.AVA_RELAY_OUTPUT_GRACE_MAX_MS || 1_000);
 
@@ -346,7 +356,7 @@ export function resolveInvocation({ machineId, id, ok, output, partial = false }
   // 結果是兩發獨立的 HTTP，結果超車的時候輸出還在路上。沒有 `onEvent` 的呼叫
   // （檔案操作那些）沒有這個問題，立刻結算，不要無謂地多等。
   if (conn.orphans) log("info", "relay.orphan_result_recovered", { machineId: conn.machineId.slice(0, 8), op: entry.op });
-  if (entry.onEvent && OUTPUT_GRACE_MS > 0) {
+  if (entry.onEvent && outputGraceMs(conn) > 0) {
     entry.settling = { ok: ok !== false, output, startedAt: Date.now(), rescued: 0 };
     armGrace(conn, id, entry);
     return true;

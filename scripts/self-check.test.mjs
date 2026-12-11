@@ -53,7 +53,43 @@ const cases = {
   // Shorthand only: the first version of the rule matched `skip: name` and missed `{ skip }`.
   "single-bucket": { "a.mjs": "// the comment may say WEED_S3_BUCKET\nconst b = process.env?.WEED_S3_BUCKET || process.env.S3_BUCKET;\n" },
   "skip-null": { "t/x.test.mjs": 'const skip = why();\ntest("t", { skip }, () => {});\n' },
+  // Both shapes the mistake was written in: the exec stream's per-chunk emit, and a collector.
+  // Production code importing the seam; a test file and a comment may name it.
+  "egress-test-seam": {
+    "runtime/apps/sandbox-runtime/src/server.mjs": 'import { _setEgressTestHooks } from "./egress/proxy.mjs";\n',
+  },
+  "utf8-chunks": {
+    "a.mjs": '  handle.on("stdout", (chunk) => {\n    emit("stdout", { data: Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk) });\n  });\n',
+    "b.mjs": '      handle.on("stderr", (c) => { stderr += String(c); });\n',
+    // A clean stdout listener right before a bad stderr one must not hide it.
+    "c.mjs": 'handle.on("stdout", (c) => chunks.push(c));\nhandle.on("stderr", (c) => { err += c.toString("utf8"); });\n',
+  },
 };
+
+test("egress-test-seam accepts tests, comments and the defining module", () => {
+  assert.equal(run({
+    "runtime/apps/sandbox-runtime/src/egress/proxy.mjs": "export function _setEgressTestHooks() {}\n",
+    "runtime/apps/sandbox-runtime/src/egress/proxy.e2e.test.mjs": 'import { _setEgressTestHooks } from "./proxy.mjs";\n_setEgressTestHooks({});\n',
+    "a.mjs": "// _setEgressTestHooks is test-only\n",
+  }).code, 0);
+});
+
+test("utf8-chunks accepts a decoder, collected Buffers, and other events", () => {
+  const ok = [
+    'handle.on("stdout", (chunk) => {\n  const data = outText.write(chunk);\n  if (data) emit("stdout", { data });\n});',
+    'handle.on("stdout", (c) => chunks.push(c));\nhandle.on("exit", () => resolve(Buffer.concat(chunks).toString("utf8")));',
+    'handle.on("data", (chunk) => { const payload = chunk.toString("base64"); });',
+    '// .on("stdout" | "stderr" | "exit", cb) in a comment',
+  ].join("\n");
+  assert.equal(run({ "a.mjs": ok }).code, 0);
+});
+
+test("utf8-chunks reports every offending listener", () => {
+  const r = run(cases["utf8-chunks"]);
+  assert.match(r.out, /\[utf8-chunks\] a\.mjs: line 1/);
+  assert.match(r.out, /\[utf8-chunks\] b\.mjs: line 1/);
+  assert.match(r.out, /\[utf8-chunks\] c\.mjs: line 2 decodes each stderr chunk/);
+});
 
 for (const [rule, tree] of Object.entries(cases)) {
   test(`rule ${rule} fires on its mistake`, () => {

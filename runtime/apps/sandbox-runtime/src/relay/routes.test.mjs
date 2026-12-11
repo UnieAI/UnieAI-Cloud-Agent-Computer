@@ -239,6 +239,27 @@ test("ad-hoc invoke carries pluginInventory (read-only, no approval) to the devi
   }
 });
 
+test("ad-hoc invoke carries syncFlush (browser computer: push the workspace, no approval) with its deadline", async () => {
+  _resetForTest();
+  const { server, base } = await startServer();
+  try {
+    const daemon = await openStream(base, "m-sf");
+    await daemon.next();
+    const pending = post(base, "/v1/relay/machines/m-sf/invoke", {}, { op: "syncFlush", args: { timeoutMs: 40000 }, timeoutMs: 45000 });
+    const inv = await daemon.next();
+    assert.equal(inv.op, "syncFlush");
+    assert.equal(inv.args.timeoutMs, 40000);
+    assert.equal(inv.deadlineMs, 45000);
+    assert.equal(inv.approval, undefined);
+    await post(base, "/v1/relay/result", { "x-machine-id": "m-sf" }, { id: inv.id, ok: true, output: { ok: true, pending: 0, status: "synced" } });
+    const r = await (await pending).json();
+    assert.deepEqual(r, { ok: true, output: { ok: true, pending: 0, status: "synced" } });
+    daemon.close();
+  } finally {
+    server.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The ad-hoc invoke door: reads free, writes only with an approval attached.
 // Added 2026-09-02 when the file panel and upload button started using this

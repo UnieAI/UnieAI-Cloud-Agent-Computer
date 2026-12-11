@@ -10,6 +10,10 @@
  * no real docker is touched.
  */
 process.env.S3_BUCKET = process.env.S3_BUCKET || "agent-fs";
+// Per-request images are refused unless allowlisted (cube/image-allowlist.mjs).
+// The override cases below are about adoption, so they run under an operator
+// allowlist that keeps the image's own user (the fake inspect carries none).
+process.env.SANDBOX_IMAGE_ALLOWLIST = "localhost/cm-agent-sandbox/*;user=image";
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -298,7 +302,7 @@ test("mid-start: a deadline already spent means one probe, no retries", async ()
 });
 
 test("per-request image override: recorded in the labels and adopted on restart; a mislabelled image is still reaped", async () => {
-  const OVERRIDE = "cm-agent-sandbox:gpu";
+  const OVERRIDE = "localhost/cm-agent-sandbox/gpu:1";
   const lbl = labels("docker-e0000090", { imageOverride: OVERRIDE });
   assert.equal(lbl["unieai.image-override"], OVERRIDE);
   assert.equal(adoptionLabels({}).hasOwnProperty("image-override"), true);
@@ -324,18 +328,18 @@ test("createSandbox records a per-request image override in the container labels
     return "";
   };
   const be = createDockerClient({ dockerRunner: runner, workspaceMountMode: "in-guest", image: IMAGE });
-  await be.createSandbox({ userId: UID, sessionId: "s1", image: "cm-agent-sandbox:gpu", workspaceMountPath: "/mnt/agent-fs/u/s1" }).catch(() => {});
+  await be.createSandbox({ userId: UID, sessionId: "s1", image: "localhost/cm-agent-sandbox/gpu:1", workspaceMountPath: "/mnt/agent-fs/u/s1" }).catch(() => {});
   await be.createSandbox({ userId: UID, sessionId: "s2", workspaceMountPath: "/mnt/agent-fs/u/s2" }).catch(() => {});
   assert.equal(seen.length, 2, "both reached docker run");
-  assert.ok(seen[0].includes("unieai.image-override=cm-agent-sandbox:gpu"), seen[0].join(" "));
-  assert.ok(!seen[1].some((a) => String(a).startsWith("unieai.image-override=cm")), "no override, no image recorded");
+  assert.ok(seen[0].includes("unieai.image-override=localhost/cm-agent-sandbox/gpu:1"), seen[0].join(" "));
+  assert.ok(!seen[1].some((a) => String(a).startsWith("unieai.image-override=")), "no override, no image recorded");
 });
 
 test("REQUIRE_CURRENT_IMAGE=on: an override sandbox is judged by what ITS ref points at now, not the deployment image", async () => {
-  const GPU = "cm-agent-sandbox:gpu";
+  const GPU = "localhost/cm-agent-sandbox/gpu:1";
   const GPU_NOW = "sha256:" + "c".repeat(64);
   const GPU_OLD = "sha256:" + "d".repeat(64);
-  const NOREF = "cm-agent-sandbox:gone";
+  const NOREF = "localhost/cm-agent-sandbox/gone:1";
   const d = daemon({
     fresh: inspectOf({ id: "fresh", sandboxId: "docker-e00000a0", image: GPU, imageId: GPU_NOW, lbl: labels("docker-e00000a0", { imageOverride: GPU }) }),
     // Same ref, a second container: the lookup is shared.
@@ -352,7 +356,7 @@ test("REQUIRE_CURRENT_IMAGE=on: an override sandbox is judged by what ITS ref po
 });
 
 test("planAdoption: an override container with no resolved ID for its ref is unverifiable, never compared to the deployment ID", () => {
-  const GPU = "cm-agent-sandbox:gpu";
+  const GPU = "localhost/cm-agent-sandbox/gpu:1";
   const insp = inspectOf({ id: "x", sandboxId: "docker-e00000b0", image: GPU, imageId: IMAGE_ID_NOW, lbl: labels("docker-e00000b0", { imageOverride: GPU }) });
   const plan = planAdoption(insp, { instance: INSTANCE, allowedImages: [IMAGE], currentImageId: IMAGE_ID_NOW, requireCurrentImage: true });
   assert.equal(plan.ok, false);
