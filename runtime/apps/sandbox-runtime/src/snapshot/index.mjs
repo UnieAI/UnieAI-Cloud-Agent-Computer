@@ -16,9 +16,10 @@
 // Sandbox image requirement: `git` must be on PATH. The cm-agent
 // Dockerfile ships it; stub mode uses the host git.
 
-import { getBackend } from "../cube/index.mjs";
+import { getBackend, sandboxTraits } from "../cube/index.mjs";
 import { SandboxError } from "../shared/error.mjs";
 import { log } from "../shared/log.mjs";
+import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 
 const SNAPSHOT_GIT_DIR = "/snapshots/.git";
 const SNAPSHOT_WORK_TREE = "/workspace";
@@ -37,6 +38,17 @@ const GIT_ENV_HEADER =
   `export GIT_WORK_TREE=${SNAPSHOT_WORK_TREE}; `;
 
 /**
+ * Version history runs git against /snapshots INSIDE the sandbox. A backend
+ * whose traits say it has neither (`snapshots: false`) answers 501 for the whole
+ * family, rather than a 500 from a git that is not there.
+ */
+function assertSnapshots(sandboxId) {
+  if (sandboxTraits(sandboxId).snapshots === false) {
+    throw new SandboxError("not_supported", "version history (snapshots) is not available in this sandbox's runtime", 501);
+  }
+}
+
+/**
  * Run a sandbox bash command, capture stdout, wait for exit. Resolves
  * `{ stdout, stderr, code }`. Rejects on backend error.
  *
@@ -53,9 +65,14 @@ function runShell(sandboxId, command, { timeoutMs = 30_000 } = {}) {
       });
       let stdout = "";
       let stderr = "";
-      handle.on("stdout", (c) => { stdout += String(c); });
-      handle.on("stderr", (c) => { stderr += String(c); });
+      // One stream each: a CJK path cut between two chunks must not come back as U+FFFD (exec/utf8-chunks.mjs).
+      const outText = chunkDecoder();
+      const errText = chunkDecoder();
+      handle.on("stdout", (c) => { stdout += outText.write(c); });
+      handle.on("stderr", (c) => { stderr += errText.write(c); });
       handle.on("exit", ({ code, error }) => {
+        stdout += outText.end();
+        stderr += errText.end();
         if (error) return reject(new Error(error));
         resolve({ stdout, stderr, code: code === null ? -1 : Number(code) });
       });
@@ -152,6 +169,7 @@ const DEDUPE_MARKER = "__snapshot_dedupe__";
  * future revert can pin to this state.
  */
 export function snapshotCreate(sandboxId, opts = {}) {
+  assertSnapshots(sandboxId);
   return withSnapshotLock(sandboxId, () => snapshotCreateUnlocked(sandboxId, opts));
 }
 
@@ -394,6 +412,7 @@ export function wholeTreeRestoreSwitch(env = process.env) {
  * snapshot is removed. UI must confirm before invoking.
  */
 export async function snapshotRestore(sandboxId, hash, { env = process.env } = {}) {
+  assertSnapshots(sandboxId);
   if (!/^[0-9a-f]{40}$/.test(String(hash || ""))) {
     throw new SandboxError(
       "bad_request",
@@ -460,6 +479,7 @@ async function snapshotRestoreUnlocked(sandboxId, hash) {
  * 還原就是 pathspec 不存在）。版本歷史「找回被刪的檔」不帶它，行為不變。
  */
 export function snapshotRestoreFile(sandboxId, hash, paths, opts = {}) {
+  assertSnapshots(sandboxId);
   return withSnapshotLock(sandboxId, () => snapshotRestoreFileUnlocked(sandboxId, hash, paths, opts));
 }
 
@@ -515,6 +535,7 @@ async function snapshotRestoreFileUnlocked(sandboxId, hash, paths, { removeMissi
  * Empty array if the ref doesn't exist yet (no snapshot taken).
  */
 export async function snapshotList(sandboxId, limit = 100, path = "", opts = {}) {
+  assertSnapshots(sandboxId);
   const { shell = runShell, detail = false, before = "" } = opts || {};
   const n = Math.max(1, Math.min(500, Number(limit) || 100));
   // Optional per-file filter: only versions in which <path> existed/changed.
@@ -774,6 +795,7 @@ function parseNameStatus(raw) {
  * base 還不存在時回空清單而不是錯誤 —— 那是「這個 session 還沒動過任何東西」。
  */
 export async function snapshotDiff(sandboxId, base) {
+  assertSnapshots(sandboxId);
   assertHash(base, "snapshot diff");
   const nonce = `--uac2-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}--`;
   const nobase = `${nonce}NOBASE`;
@@ -842,6 +864,7 @@ export function assembleDiff(base, stdout, nonce, nobase) {
  * base 不存在 → `{ base, files: null }`（說不出來，不是「沒有改動」）。
  */
 export async function snapshotChanges(sandboxId, base, { shell = runShell } = {}) {
+  assertSnapshots(sandboxId);
   assertHash(base, "snapshot changes");
   const nonce = `--uac2-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}--`;
   const nobase = `${nonce}NOBASE`;
@@ -926,6 +949,7 @@ function watchablePath(p) {
  * base 不存在 → `{ base, files: null }`。
  */
 export async function snapshotWatch(sandboxId, base, { paths = [], legacy = false, shell = runShell, timeoutMs = WATCH_TIMEOUT_MS, refreshMs = LEGACY_LIST_REFRESH_MS } = {}) {
+  assertSnapshots(sandboxId);
   assertHash(base, "snapshot watch");
   if (!Array.isArray(paths)) throw new SandboxError("bad_request", "paths must be an array", 400);
   const list = [...new Set(paths.map(watchablePath).filter(Boolean))];
@@ -1060,6 +1084,7 @@ export async function snapshotWatch(sandboxId, base, { paths = [], legacy = fals
  * 那句話，而不是在這裡編一段假的 diff。
  */
 export async function snapshotFileDiff(sandboxId, base, path) {
+  assertSnapshots(sandboxId);
   assertHash(base, "snapshot file diff");
   const rel = assertRelPath(path);
   const quoted = `'${rel.replace(/'/g, "'\\''")}'`;

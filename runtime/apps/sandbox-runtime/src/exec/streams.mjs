@@ -17,6 +17,7 @@ import { log } from "../shared/log.mjs";
 import { writeSseEvent, writeSseHeartbeat, writeSseHeaders, closeSse } from "../shared/sse.mjs";
 import { touchActivity } from "../pool/manager.mjs";
 import { notifyExecFinished } from "../env-capture/index.mjs";
+import { chunkDecoder } from "./utf8-chunks.mjs";
 
 const execs = new Map(); // execId -> entry
 
@@ -175,13 +176,25 @@ export function registerExec({ sandboxId, handle, kind, command, timeoutMs, user
     touchActivity(sandboxId, entry.kind);
   };
 
+  // One decoder per stream: a character split across two chunks comes out
+  // whole instead of as two U+FFFD (exec/utf8-chunks.mjs).
+  const outText = chunkDecoder();
+  const errText = chunkDecoder();
   handle.on("stdout", (chunk) => {
-    emit("stdout", { data: Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk) });
+    const data = outText.write(chunk);
+    if (data) emit("stdout", { data });
   });
   handle.on("stderr", (chunk) => {
-    emit("stderr", { data: Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk) });
+    const data = errText.write(chunk);
+    if (data) emit("stderr", { data });
   });
   handle.on("exit", (info = {}) => {
+    if (entry.status === "running") {
+      const outTail = outText.end();
+      if (outTail) emit("stdout", { data: outTail });
+      const errTail = errText.end();
+      if (errTail) emit("stderr", { data: errTail });
+    }
     finalizeExec(entry, { exitCode: info.code, signal: info.signal, error: info.error });
   });
   handle.on("error", (err) => {

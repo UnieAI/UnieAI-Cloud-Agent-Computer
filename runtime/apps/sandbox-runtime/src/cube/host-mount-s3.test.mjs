@@ -244,6 +244,30 @@ test("an s3-driver sandbox runs as the mount's owner, primary group the workspac
   assert.ok(!(await runArgsFor(fakeMount("weed"))).includes("--user"));
 });
 
+// The 2026-12-08 sync brought copilot-v2's own `user` parameter (per-request
+// images, image-allowlist.mjs) next to CAC's: the merged docker.mjs pushed
+// `--user` twice until one of them was removed. Docker takes the last one, so a
+// second flag would silently decide who owns the sandbox's files.
+test("one --user, and with the s3 driver it is the mount's owner even for an allowlisted image override", async () => {
+  const count = (args) => args.filter((a) => a === "--user").length;
+  assert.equal(count(await runArgsFor(fakeMount(HOST_MOUNT_DRIVER_S3))), 1);
+  const ref = "localhost/bench/task-1:v1";
+  const prev = process.env.SANDBOX_IMAGE_ALLOWLIST;
+  process.env.SANDBOX_IMAGE_ALLOWLIST = "localhost/bench/*";
+  try {
+    const calls = [];
+    const runner = async (args) => { calls.push(args); return args[0] === "run" ? "cid123\n" : ""; };
+    const client = createDockerClient({ dockerRunner: runner, workspaceMountMode: "host", hostMount: fakeMount(HOST_MOUNT_DRIVER_S3) });
+    await client.createSandbox({ workspaceMountPath: "/mnt/agent-fs/users/u1/workspace", image: ref });
+    const run = calls.find((a) => a[0] === "run");
+    assert.ok(run.includes(ref), "the override image is what runs");
+    assert.equal(count(run), 1, run.join(" "));
+    assert.equal(run[run.indexOf("--user") + 1], "2468:2468", "not the override default 1000:1000");
+  } finally {
+    if (prev === undefined) delete process.env.SANDBOX_IMAGE_ALLOWLIST; else process.env.SANDBOX_IMAGE_ALLOWLIST = prev;
+  }
+});
+
 test("the manager tells docker.mjs which uid to run as only for s3", async () => {
   const h = harness();
   assert.equal(createHostMountManager({ config: cfg, ...h }).sandboxUid, 2468);

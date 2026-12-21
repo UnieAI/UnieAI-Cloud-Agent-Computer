@@ -1,5 +1,5 @@
 import http from "node:http";
-import { effectiveTotalMax, effectiveUserMaxActive, envResourceDefaults, getPoolPolicy, setPoolPolicy } from "./pool/policy.mjs";
+import { effectiveTotalMax, effectiveUserMaxActive, envResourceDefaults, getPoolPolicy, resourceDefaults, setPoolPolicy } from "./pool/policy.mjs";
 import { setOrgCaps } from "./pool/org-caps.mjs";
 import { measureHost } from "./pool/host-admission.mjs";
 import path from "node:path";
@@ -15,9 +15,20 @@ loadEnv();
 import { config, liveWorkspaceMode } from "./config.mjs";
 import { log } from "./shared/log.mjs";
 import { verifyInternalToken, resolveCallerUserId, resolveCallerIsPlatformAdmin, verifySkillUninstallGrant } from "./shared/auth.mjs";
-import { assertLegacyIdentity, callerOwnsEntry, isNamespacedRoute, namespaceBody, namespaceRequest, stripResponse } from "./shared/callers.mjs";
+import {
+  assertLegacyIdentity, callerIdForEntry, callerIdOf, callerOwnsEntry, isNamespacedRoute, loadCallers,
+  namespaceBody, namespaceRequest, stripResponse,
+} from "./shared/callers.mjs";
 import { SandboxError, toErrorPayload } from "./shared/error.mjs";
 import { getOrCreateRequestId } from "./shared/trace.mjs";
+import { CONTRACT_VERSION, SERVICE_VERSION, buildId } from "./contract/version.mjs";
+import { buildCapabilities } from "./contract/capabilities.mjs";
+import { applyCallerQuota, runtimeCandidates } from "./pool/allocate-options.mjs";
+import { recordAllocation, renderAttributedMetrics, renderEgressMetrics } from "./shared/metrics.mjs";
+import { assertEgressConfig } from "./egress/config.mjs";
+import { WISP_PATH_RE, closeAllEgressSessions, egressActiveByCaller, egressStatus, handleEgressUpgrade, mintEgressTicket, revokeEgressTicket } from "./egress/proxy.mjs";
+import { chunkDecoder } from "./exec/utf8-chunks.mjs";
+import { resolveSandboxInstance } from "./cube/docker.mjs";
 
 import {
   allocateSandbox,
@@ -58,7 +69,8 @@ import {
   listProcesses,
   gcExitedProcesses
 } from "./exec/processManager.mjs";
-import { getBackend, getRelayBackend } from "./cube/index.mjs";
+import { MACHINE_RUNTIMES, defaultRuntimeName, getBackend, getRelayBackend, isKnownRuntime, listRuntimes } from "./cube/index.mjs";
+import { authorizeImageOverride } from "./cube/image-allowlist.mjs";
 import { listMachineTerminals } from "./terminal/machine-list.mjs";
 import { invoke as relayInvoke, machineSupportsOp } from "./relay/registry.mjs";
 import { healthzVerdict } from "./cube/tree-health.mjs";
@@ -78,9 +90,10 @@ import { handleUserWorkspaceUpload } from "./files/user-workspace-upload.mjs";
 import { quotaService, limits as quotaLimits, startQuotaEnforcer } from "./quota/index.mjs";
 import { handleDownload, handleList } from "./files/download.mjs";
 import { processBatchWrite } from "./files/batch.mjs";
-import { captureBaseline, clearBaseline, persistArtifacts } from "./artifacts/persist.mjs";
+import { prepareArtifactBaseline, persistArtifacts } from "./artifacts/persist.mjs";
 import { loadManifest, listWorkspaceManifest, statWorkspacePath, updateManifest, SKIP_WRITE, readFile, deleteFile, isSystemDeleteProtected } from "./workspace/userStore.mjs";
 import { toWorkspaceRelativePath } from "./workspace/guard.mjs";
+import { checkAndDelete, readConditions } from "./workspace/versioned.mjs";
 import { notifyMemoryChange, probeMemorySync } from "./workspace/memorySync.mjs";
 import { notifySkillChange, skillNameOf, probeSkillSync } from "./workspace/skillSync.mjs";
 
@@ -140,8 +153,89 @@ function publicItem(entry, now = Date.now()) {
     remaining_ms: typeof entry.ttlAt === "number" ? Math.max(0, entry.ttlAt - now) : null,
     lifetime_ms: typeof entry.ttlAt === "number" && typeof entry.leasedAt === "number"
       ? Math.max(0, entry.ttlAt - entry.leasedAt)
-      : null
+      : null,
+    // Contract 1.1: the runtime this sandbox runs on (the deployment default,
+    // a registered runtime, or ssh/relay for a machine-bound one).
+    runtime: entry.runtime || null
   };
+}
+
+/**
+ * A namespaced caller never sees an object key: `s3_key` is `users/<ns>--<id>/…`
+ * (or `cm-agent-artifacts/<ns>--<id>/…`), i.e. its own namespace prefix and the
+ * bucket layout, and `stripResponse` only strips whole identity fields. The field
+ * is dropped, at any depth, for namespaced callers; the shared token's reply is
+ * returned as the same object, untouched.
+ */
+function withoutStorageKeys(req, body) {
+  if (!req.cacCaller) return body;
+  const drop = (v) => {
+    if (Array.isArray(v)) return v.map(drop);
+    if (!v || typeof v !== "object") return v;
+    const out = {};
+    for (const [k, x] of Object.entries(v)) if (k !== "s3_key") out[k] = drop(x);
+    return out;
+  };
+  return drop(body);
+}
+
+/** A runtime name as a metrics label: a known name, or `unknown` (never a raw request value). */
+function runtimeLabel(name) {
+  const n = name || defaultRuntimeName();
+  return isKnownRuntime(n) || MACHINE_RUNTIMES.includes(n) ? n : "unknown";
+}
+
+/**
+ * Is this request the operator (the shared SANDBOX_INTERNAL_TOKEN)? For routes
+ * that take no token but say more to the operator than to the world (/metrics).
+ * A namespaced caller key or a JWT is not the operator.
+ */
+function isOperatorRequest(req) {
+  try {
+    const auth = verifyInternalToken(req);
+    return auth.ok === true && !auth.caller && !auth.claims;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Wrap the allocate handler with sandbox_allocations_total{caller,runtime,outcome}.
+ * `metric.runtime` starts as the deployment default; the handler sets it to
+ * the requested primary once that is validated, and a success reports the
+ * runtime actually used. Every label is from a closed set (shared/metrics.mjs).
+ */
+function countAllocations(handler) {
+  return async (req, res, ctx) => {
+    const metric = { caller: callerIdOf(req.cacCaller), runtime: runtimeLabel(null) };
+    let result;
+    try {
+      result = await handler(req, res, ctx, metric);
+    } catch (err) {
+      recordAllocation({ ...metric, outcome: "refused" });
+      throw err;
+    }
+    recordAllocation({ caller: metric.caller, runtime: runtimeLabel(result.entry.runtime), outcome: result.reconnect ? "reused" : "created" });
+  };
+}
+
+/**
+ * Boot check of CAC_CALLERS: it parses (an invalid registry used to surface
+ * only on the first request, as a reply with no status), and every runtime a
+ * caller is allowed is one this process knows. A misspelt runtime would
+ * otherwise boot as "this caller can use nothing".
+ */
+function assertCallerRegistry() {
+  const callers = loadCallers();
+  for (const c of callers) {
+    for (const r of c.runtimes || []) {
+      if (!isKnownRuntime(r)) {
+        throw new Error(`CAC_CALLERS: caller "${c.id}" lists runtime "${r}", which is not registered here (known: ${listRuntimes().map((x) => x.name).join(", ")})`);
+      }
+    }
+  }
+  log("info", "sandbox.callers_loaded", { callers: callers.map((c) => c.id), runtimes: listRuntimes().map((r) => r.name) });
+  return callers;
 }
 
 function writeJson(res, status, body, requestId) {
@@ -213,9 +307,11 @@ async function readJsonBody(req) {
 function collectHandle(handle) {
   return new Promise((resolve) => {
     let stdout = "", stderr = "";
-    handle.on("stdout", (c) => { stdout += String(c); });
-    handle.on("stderr", (c) => { stderr += String(c); });
-    handle.on("exit", (evt) => resolve({ stdout, stderr, code: evt?.code ?? -1 }));
+    const outText = chunkDecoder();
+    const errText = chunkDecoder();
+    handle.on("stdout", (c) => { stdout += outText.write(c); });
+    handle.on("stderr", (c) => { stderr += errText.write(c); });
+    handle.on("exit", (evt) => resolve({ stdout: stdout + outText.end(), stderr: stderr + errText.end(), code: evt?.code ?? -1 }));
     handle.drainBufferedEvents?.();
   });
 }
@@ -275,11 +371,19 @@ const routes = [
         // 對不上＝URL 指錯台，那一台就不拿來放新的使用者。
         shardId: process.env.SANDBOX_RUNTIME_SHARD_ID || null,
         nativeAgents: true,
+        // The per-owner workspace file API takes If-None-Match / If-Match and hands out
+        // version tokens (`etag`) on the listing, stat and write replies (workspace/versioned.mjs).
+        // A client reads this before relying on it; an older runtime simply lacks the field.
+        workspaceConditional: true,
         cloudImage: process.env.SANDBOX_DOCKER_IMAGE || "cm-agent-sandbox:weed-mount",
         artifactId: NATIVE_ARTIFACT_ID,
         mode: config.mode,
         active: listActive().length,
-        ts: new Date().toISOString()
+        ts: new Date().toISOString(),
+        // Contract 1.1 (added, nothing above changed: Rabi's probes read those).
+        version: SERVICE_VERSION,
+        contract: CONTRACT_VERSION,
+        build: buildId(),
       }, ctx.requestId);
     }
   },
@@ -289,12 +393,82 @@ const routes = [
     requiresAuth: false,
     handler: async (req, res) => {
       const active = listActive();
-      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
-      res.end(
+      let body =
         `# HELP sandbox_active_total Active sandboxes\n` +
         `# TYPE sandbox_active_total gauge\n` +
-        `sandbox_active_total ${active.length}\n`
-      );
+        `sandbox_active_total ${active.length}\n`;
+      // Per-caller / per-runtime series only for the operator token: they name
+      // the configured callers (shared/metrics.mjs). Without it, the reply is
+      // exactly what it always was.
+      if (isOperatorRequest(req)) {
+        body += renderAttributedMetrics(active, {
+          callerOf: (e) => callerIdForEntry(e),
+          runtimeOf: (e) => runtimeLabel(e.runtime),
+        });
+        body += renderEgressMetrics(egressActiveByCaller());
+      }
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+      res.end(body);
+    }
+  },
+  {
+    // Contract 1.1. Which service and contract this is, and what THIS caller
+    // may do: its id/namespace, its limits, the runtimes it may use, features.
+    // On the namespaced allowlist on purpose: it names no tenant.
+    method: "GET",
+    pattern: /^\/v1\/capabilities\/?$/,
+    handler: async (req, res, ctx) => {
+      let instance = null;
+      try { instance = resolveSandboxInstance(); } catch { instance = null; }
+      writeJson(res, 200, buildCapabilities({
+        caller: req.cacCaller || null,
+        runtimes: listRuntimes(),
+        instance,
+        build: buildId(),
+        matchRoute,
+        isNamespacedRoute,
+        userS3Enabled: Boolean(config.workspace?.userS3Enabled),
+        egress: egressStatus(),
+      }), ctx.requestId);
+    }
+  },
+  {
+    // Contract 1.2: a one-use ticket for the Wisp egress proxy (egress/proxy.mjs).
+    // On the namespaced allowlist: `user_id` comes through the door (readJsonBody
+    // namespaces it) and the ticket binds the caller's namespace, so per-user
+    // caps never mix two callers' users. 501 egress_proxy_disabled when off.
+    method: "POST",
+    pattern: /^\/v1\/egress\/tickets\/?$/,
+    handler: async (req, res, ctx) => {
+      const body = await readJsonBody(req);
+      const reply = mintEgressTicket({ caller: req.cacCaller || null, body });
+      log("info", "egress.ticket_minted", {
+        requestId: ctx.requestId, caller_id: callerIdOf(req.cacCaller), user: body.user_id,
+        expires_at: reply.expires_at, allowlist: reply.policy.allow ? reply.policy.allow.length : null,
+        jti: reply.jti, reusable: reply.reusable,
+      });
+      writeJson(res, 200, reply, ctx.requestId);
+    }
+  },
+  {
+    // Revoke a ticket: its open session is closed, later opens are refused.
+    // Operator: any namespace. A namespaced caller: its own namespace only
+    // (egress/proxy.mjs revokeEgressTicket). No identity in the path.
+    method: "DELETE",
+    pattern: /^\/v1\/egress\/tickets\/(?<jti>[^/]+)\/?$/,
+    handler: async (req, res, ctx) => {
+      writeJson(res, 200, revokeEgressTicket({ caller: req.cacCaller || null, jti: ctx.params.jti }), ctx.requestId);
+    }
+  },
+  {
+    // The Wisp WebSocket itself is served by the server's "upgrade" handler
+    // (below); its credential is the ticket, not a token, hence public. A plain
+    // GET gets this 426 and nothing else: it names no tenant.
+    method: "GET",
+    pattern: /^\/v1\/egress\/wisp\/?$/,
+    requiresAuth: false,
+    handler: async (req, res, ctx) => {
+      writeJson(res, 426, { error: { code: "upgrade_required", message: "this endpoint is a WebSocket (Wisp); open it with a ticket", status: 426, request_id: ctx.requestId, details: null } }, ctx.requestId);
     }
   },
 
@@ -479,7 +653,8 @@ const routes = [
   {
     method: "POST",
     pattern: /^\/v1\/sandboxes\/?$/,
-    handler: async (req, res, ctx) => {
+    // sandbox_allocations_total{caller,runtime,outcome}: see countAllocations, above the table.
+    handler: countAllocations(async (req, res, ctx, metric) => {
       const body = await readJsonBody(req);
       const {
         user_id, session_id, image, resource_quota, ttl_seconds, network_policy,
@@ -551,13 +726,36 @@ const routes = [
       if (machine && !machineTarget) {
         throw new SandboxError("bad_request", "machine must be an object with string id and kind", 400);
       }
+      // Contract 1.1: `runtime` / `runtime_fallback` (pool/allocate-options.mjs).
+      // Absent = the deployment default, exactly as before; null is passed on.
+      const runtimes = runtimeCandidates(body, { caller: req.cacCaller || null, isKnown: isKnownRuntime, defaultName: defaultRuntimeName() });
+      metric.runtime = runtimeLabel(runtimes?.[0] ?? null);
+      // A namespaced caller's per-sandbox limits; the shared token's quota passes through untouched.
+      const resourceQuota = applyCallerQuota(resource_quota, req.cacCaller || null, resourceDefaults(envResourceDefaults()));
+      const callerCap = req.cacCaller?.limits?.maxSandboxes != null
+        ? { id: req.cacCaller.id, namespace: req.cacCaller.namespace, maxSandboxes: req.cacCaller.limits.maxSandboxes }
+        : null;
+      // Per-sandbox image (benchmarks run each task in its own image). Refused
+      // unless the operator allowlisted it (SANDBOX_IMAGE_ALLOWLIST, see
+      // cube/image-allowlist.mjs) — unset = refused, which is what every
+      // caller that never sent an image already had. Checked here, before any
+      // pool work, so a refused request never reuses or starts anything.
+      let imageOverride = null;
+      if (image != null && image !== "") {
+        if (machineTarget) {
+          throw new SandboxError("bad_request", "image cannot be combined with machine: a per-sandbox image only applies to cloud sandboxes", 400);
+        }
+        imageOverride = authorizeImageOverride(image, { context: { userId: user_id || null, sessionId: session_id || null } })?.ref ?? null;
+      }
       const { entry, fromPool, reconnect } = await allocateSandbox({
         userId: user_id,
         machine: machineTarget,
+        runtimes,
+        callerCap,
         endUserId: end_user_id || null,
         sessionId: session_id,
-        image,
-        resourceQuota: resource_quota,
+        image: imageOverride,
+        resourceQuota,
         ttlSec: ttl_seconds,
         idleTimeoutSec: idle_timeout_sec,
         networkPolicy: network_policy,
@@ -568,17 +766,8 @@ const routes = [
         // billing aggregation) — stub backend ignores these.
         metadata: metadata && typeof metadata === "object" ? metadata : null
       });
-      // The git baseline is a cloud-sandbox ritual; on an Rabi Local machine it
-      // would be a `git add`/`commit` in the user's folder — a write that
-      // needs approval, and nothing the user asked for.
-      if (!reconnect && entry.machineKind !== "local") {
-        try { await captureBaseline(entry.sandboxId); } catch (err) { log("warn", "baseline.capture_failed", { sandboxId: entry.sandboxId, message: err?.message }); }
-        // (Removed: hydrateSandboxFromUser + startPeriodicSync. A user-mode
-        // workspace is a weed-mount FUSE view of the S3 store — the container
-        // sees every durable file the instant it mounts, with no S3→sandbox
-        // hydrate to run and no periodic sandbox→S3 flush to schedule. See
-        // docs/plan-remove-stub-subsystem.md.)
-      }
+      // Allocation only attaches the workspace. A file inventory belongs to
+      // the file panel or the first operation that needs a pre-write baseline.
       writeJson(res, 200, {
         sandbox_id: entry.sandboxId,
         workspace_id: entry.workspaceId,
@@ -586,9 +775,11 @@ const routes = [
         workspace_mode: entry.workspaceMode,
         from_pool: fromPool,
         reconnect,
-        ttl_at: new Date(entry.ttlAt).toISOString()
+        ttl_at: new Date(entry.ttlAt).toISOString(),
+        runtime: entry.runtime || null
       }, ctx.requestId);
-    }
+      return { entry, reconnect };
+    })
   },
   {
     method: "POST",
@@ -649,6 +840,7 @@ const routes = [
         throw new SandboxError("bad_request", "command is required", 400);
       }
       const backend = getBackend(sandboxId);
+      await prepareArtifactBaseline(sandboxId);
       const handle = await backend.spawnLongLivedProcess(sandboxId, {
         command,
         args: Array.isArray(args) ? args : [],
@@ -768,6 +960,7 @@ const routes = [
     handler: async (req, res, ctx) => {
       const body = await readJsonBody(req);
       const backend = getBackend(ctx.params.id);
+      await prepareArtifactBaseline(ctx.params.id);
       const out = await openSandboxTerminal({
         sandboxId: ctx.params.id,
         backend,
@@ -863,6 +1056,7 @@ const routes = [
     method: "POST",
     pattern: /^\/v1\/sandboxes\/(?<id>[^/]+)\/upload\/?$/,
     handler: async (req, res, ctx) => {
+      await prepareArtifactBaseline(ctx.params.id);
       const result = await handleUpload({ sandboxId: ctx.params.id, req, url: ctx.url });
       writeJson(res, 200, result, ctx.requestId);
     }
@@ -891,6 +1085,7 @@ const routes = [
     handler: async (req, res, ctx) => {
       const body = await readJsonBody(req);
       const backend = getBackend(ctx.params.id);
+      await prepareArtifactBaseline(ctx.params.id);
       const result = await processBatchWrite({ sandboxId: ctx.params.id, body, backend });
       writeJson(res, 200, result, ctx.requestId);
     }
@@ -1075,7 +1270,7 @@ const routes = [
       // (the file the agent just bash-created shows up) instead of the stale
       // index. stub mode keeps the manifest as its source of truth.
       const manifest = liveWorkspaceMode()
-        ? await listWorkspaceManifest(owner)
+        ? await listWorkspaceManifest(owner, { fresh: ctx.url.searchParams.get("reuse") !== "1" })
         : await loadManifest(owner);
       writeJson(res, 200, {
         user_id: userId,
@@ -1245,7 +1440,7 @@ const routes = [
         req,
         url: ctx.url,
       });
-      writeJson(res, 200, result, ctx.requestId);
+      writeJson(res, 200, withoutStorageKeys(req, result), ctx.requestId);
     }
   },
   {
@@ -1286,6 +1481,16 @@ const routes = [
           `"${relPath}" is a protected system folder and cannot be deleted. ` +
           `To remove a single skill or memory, delete its specific item instead.`, 403);
       }
+      // `If-Match: <version token>` (workspace/versioned.mjs): delete only that version.
+      // Checked and done BEFORE the index is touched, so a refused delete changes nothing.
+      // A 412 carries the current token. Without the header: unchanged.
+      const cond = readConditions(req.headers);
+      if (cond?.ifNoneMatch) throw new SandboxError("bad_request", "If-None-Match does not apply to a delete", 400);
+      let conditionalDeleted = false;
+      if (cond?.ifMatch) {
+        await checkAndDelete({ owner, rel: relPath, ifMatch: cond.ifMatch, del: (storeEtag) => deleteFile(owner, relPath, { ifMatch: storeEtag }) });
+        conditionalDeleted = true;
+      }
       // Compare-and-swap so a parallel upload or sync can't see a stale
       // baseline and resurrect the deleted entry. The mutation removes ONE
       // path, so re-applying it on a newer baseline is exactly right.
@@ -1294,11 +1499,13 @@ const routes = [
         const had = Object.prototype.hasOwnProperty.call(manifest.entries, relPath);
         if (had) delete manifest.entries[relPath];
         return had;
-      });
+      }) || conditionalDeleted;
       // Plain-tree: actually remove the S3 object (not just the index entry).
       // Outside the CAS: it is not idempotent-cheap to repeat on every retry,
       // and the index removal above is what hides the file either way.
-      try { await deleteFile(owner, relPath); } catch { /* tolerate — index removal already hides it */ }
+      if (!conditionalDeleted) {
+        try { await deleteFile(owner, relPath); } catch { /* tolerate — index removal already hides it */ }
+      }
 
       // (Removed: mirror-delete into a live sandbox. The S3 object delete above
       // removes it from the weed-mount workspace directly — `/workspace` IS S3 —
@@ -1494,7 +1701,7 @@ const routes = [
         userId: body?.user_id,
         sessionId: body?.session_id
       });
-      writeJson(res, 200, result, ctx.requestId);
+      writeJson(res, 200, withoutStorageKeys(req, result), ctx.requestId);
     }
   },
   {
@@ -1550,7 +1757,6 @@ const routes = [
     handler: async (req, res, ctx) => {
       const body = await readJsonBody(req).catch(() => ({}));
       const keepWorkspace = body?.keep_workspace === true;
-      clearBaseline(ctx.params.id);
       await releaseSandbox(ctx.params.id, { keepWorkspace, destroy: true });
       writeJson(res, 200, { released: true, sandbox_id: ctx.params.id }, ctx.requestId);
     }
@@ -1595,6 +1801,7 @@ function sandboxLookupBody(entry) {
     workspace_id: entry.workspaceId,
     status: entry.status,
     machine_kind: entry.machineKind || null,
+    runtime: entry.runtime || null,
   };
 }
 
@@ -1605,7 +1812,7 @@ function sandboxLookupBody(entry) {
 function phaseLookupBody(hit) {
   if (hit.entry) return { ...sandboxLookupBody(hit.entry), phase: hit.phase };
   const t = hit.placeholder || hit.tombstone;
-  return { sandbox_id: null, workspace_id: null, status: hit.phase, machine_kind: t?.machineKind || null, phase: hit.phase };
+  return { sandbox_id: null, workspace_id: null, status: hit.phase, machine_kind: t?.machineKind || null, runtime: t?.runtime || null, phase: hit.phase };
 }
 
 /**
@@ -1707,7 +1914,7 @@ async function handleRequest(req, res) {
         }
       }
     } catch (err) {
-      log("warn", "sandbox.caller_rejected", { requestId, path: url.pathname, caller: auth.caller?.id || "shared", reason: err?.details?.reason || err?.code });
+      log("warn", "sandbox.caller_rejected", { requestId, path: url.pathname, caller_id: callerIdOf(auth.caller), reason: err?.details?.reason || err?.code });
       return writeError(res, err, requestId);
     }
 
@@ -1754,7 +1961,7 @@ async function handleRequest(req, res) {
           if (mismatch) {
             log("warn", "sandbox.ownership_denied", {
               requestId, path: url.pathname, scope: ownerCheck,
-              caller: caller || null, owner: owner || null,
+              caller: caller || null, owner: owner || null, caller_id: callerIdOf(auth.caller),
             });
             return writeError(
               res,
@@ -1768,7 +1975,7 @@ async function handleRequest(req, res) {
           // Warn-only telemetry so operators can confirm callers thread
           // identity correctly BEFORE flipping SANDBOX_ENFORCE_OWNERSHIP=1.
           log("warn", "sandbox.ownership_mismatch", {
-            requestId, path: url.pathname, scope: ownerCheck, caller, owner,
+            requestId, path: url.pathname, scope: ownerCheck, caller, owner, caller_id: callerIdOf(auth.caller),
           });
         }
       }
@@ -1787,6 +1994,8 @@ async function handleRequest(req, res) {
     log(level, "sandbox.handler_error", {
       requestId,
       path: url.pathname,
+      // Public routes never pass the door, so no caller is known there.
+      caller_id: route.requiresAuth === false ? null : callerIdOf(auth.caller),
       code: err?.code || "internal_error",
       message: err?.message || String(err)
     });
@@ -1797,11 +2006,41 @@ async function handleRequest(req, res) {
 
 const server = http.createServer((req, res) => {
   handleRequest(req, res).catch((err) => {
-    log("error", "sandbox.unhandled", { message: err?.message || String(err) });
+    // Something threw outside the handler's own try (auth, the door, the
+    // ownership check). This used to end the response with no status line set,
+    // i.e. an EMPTY 200 that a caller reads as success. Now it is a real 500
+    // with the request id; a response already under way is only ended.
+    const requestId = String(res.getHeader?.("x-request-id") || "") || null;
+    log("error", "sandbox.unhandled", { requestId, message: err?.message || String(err) });
+    if (!res.headersSent) {
+      try {
+        return writeError(res, new SandboxError("internal_error", "The request failed before it reached its handler", 500, { reason: "unhandled" }), requestId);
+      } catch { /* fall through to end */ }
+    }
     if (!res.writableEnded) {
       try { res.end(); } catch { /* noop */ }
     }
   });
+});
+
+/**
+ * WebSocket upgrades: ONLY the egress proxy's path. Anything else is cut
+ * without an answer (no other route speaks WebSocket; before this handler
+ * existed node closed every upgrade the same way).
+ */
+server.on("upgrade", (req, socket, head) => {
+  let url = null;
+  try { url = new URL(req.url || "/", "http://localhost"); } catch { url = null; }
+  if (!url || !WISP_PATH_RE.test(url.pathname)) {
+    socket.destroy();
+    return;
+  }
+  try {
+    handleEgressUpgrade(req, socket, head, url);
+  } catch (err) {
+    log("error", "egress.upgrade_failed", { message: err?.message || String(err) });
+    socket.destroy();
+  }
 });
 
 /**
@@ -1882,6 +2121,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
 try {
   assertSandboxModeSafe();
   assertSwitchesValid();
+  assertCallerRegistry();
+  assertEgressConfig();
 } catch (err) {
   log("error", "sandbox.boot_aborted", { message: err?.message || String(err) });
   process.exit(1);
@@ -1896,8 +2137,12 @@ startReaper();
 // them when SANDBOX_ADOPT_ON_BOOT=off — are reaped as before.
 if (config.mode === "docker") {
   // Fail the boot on a bad SANDBOX_INSTANCE, rather than on the first allocate.
-  const { resolveSandboxInstance } = await import("./cube/docker.mjs");
-  resolveSandboxInstance();
+  const { resolveSandboxInstance, warnForeignInstanceSandboxes } = await import("./cube/docker.mjs");
+  const instance = resolveSandboxInstance();
+  // Sandboxes of OTHER instances on this dockerd are neither adopted nor ever
+  // reaped by this process. Say so once (e.g. Rabi switching to this code
+  // without SANDBOX_INSTANCE=copilot-v2). Read-only; never touches them.
+  void warnForeignInstanceSandboxes({ instance });
   // Host-mount mode only: clear the mounts a previous process left behind.
   // This is NOT cosmetic. A weed process that died with its host leaves its
   // `fuse.seaweedfs` line in /proc/mounts while every syscall against the path
@@ -1930,7 +2175,7 @@ if (config.mode === "docker") {
   // 「依主機負載動態調整 CPU」（平台設定的開關，pool/cpu-tuner.mjs）。計時器一直在跑，但開關關著
   // （預設）時它什麼都不做 —— 只會把它自己改過的沙盒改回固定值。
   Promise.all([import("./pool/cpu-tuner.mjs"), import("./pool/manager.mjs"), import("./cube/index.mjs")])
-    .then(([{ startCpuTuner }, { listCloudSandboxIds }, { getBackend }]) => startCpuTuner({ list: listCloudSandboxIds, backendOf: getBackend }))
+    .then(([{ startCpuTuner }, { listCloudSandboxIds, cpuCeilingFor }, { getBackend }]) => startCpuTuner({ list: listCloudSandboxIds, backendOf: getBackend, ceilingOf: cpuCeilingFor }))
     .catch((err) => log("warn", "sandbox.cpu_tuner_start_failed", { error: err?.message || String(err) }));
 
   // Pin the sandbox image against kubelet's own garbage collector, then keep
@@ -2005,6 +2250,8 @@ function shutdown(signal) {
     try { interruptRunningExecs(); } catch (err) { log("warn", "sandbox.shutdown_interrupt_failed", { message: err?.message || String(err) }); }
   };
   interrupt();
+  // Egress sessions are upgraded sockets: server.close() would wait for them.
+  try { closeAllEgressSessions("shutdown"); } catch (err) { log("warn", "egress.shutdown_failed", { message: err?.message || String(err) }); }
   setTimeout(() => { interrupt(); process.exit(1); }, 13_000).unref();
   const capped = (p, ms) => Promise.race([p, new Promise((r) => setTimeout(r, ms).unref())]);
   const closed = new Promise((resolve) => server.close(() => resolve()));
@@ -2031,6 +2278,15 @@ process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 }
 
+/**
+ * The route table as data ({ method, pattern, requiresAuth }), for the contract
+ * manifest (scripts/export-contract.mjs → contract/routes.json). A copy: the
+ * table itself is not for editing from outside.
+ */
+function routeTable() {
+  return routes.map(({ method, pattern, requiresAuth }) => ({ method, pattern, requiresAuth: requiresAuth !== false }));
+}
+
 // matchRoute is exported for tests that must prove a route exists before
 // asserting it is refused (a missing route answers 404 for every caller).
-export { server, handleRequest, assertSandboxModeSafe, assertSwitchesValid, matchRoute };
+export { server, handleRequest, assertSandboxModeSafe, assertSwitchesValid, assertCallerRegistry, matchRoute, routeTable };

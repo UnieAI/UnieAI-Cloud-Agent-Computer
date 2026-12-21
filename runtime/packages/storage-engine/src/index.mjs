@@ -64,11 +64,6 @@ export function isPreconditionFailed(err) {
   return name === "PreconditionFailed" || err?.$metadata?.httpStatusCode === 412;
 }
 
-/** ETag over content, so it actually identifies a version. */
-function localEtag(buf) {
-  return `"${crypto.createHash("sha256").update(buf).digest("hex").slice(0, 32)}"`;
-}
-
 /**
  * Serialises local-fs conditional writes per key.
  *
@@ -123,12 +118,10 @@ function isStreamBody(body) {
 async function localPutStream(target, key, bucket, body, contentType) {
   await fs.mkdir(path.dirname(target), { recursive: true });
   const tmp = `${target}.tmp-${crypto.randomUUID().slice(0, 12)}`;
-  const hash = crypto.createHash("sha256");
   const handle = await fs.open(tmp, "wx");
   try {
     for await (const chunk of body) {
       const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      hash.update(b);
       await handle.write(b);
     }
     await handle.close();
@@ -138,37 +131,64 @@ async function localPutStream(target, key, bucket, body, contentType) {
     await fs.rm(tmp, { force: true }).catch(() => {});
     throw err;
   }
-  return { key, bucket: localBucket(bucket), etag: `"${hash.digest("hex").slice(0, 32)}"`, contentType };
+  return { key, bucket: localBucket(bucket), etag: await localStatEtag(target), contentType };
+}
+
+/**
+ * The local-fs etag: size + mtime in NANOSECONDS, from one stat. The SAME
+ * function answers a PUT, a GET, a HEAD and a listing — they used to disagree
+ * (PUT/GET a content hash, HEAD/listing `local-<size>`), so a version read from
+ * a listing could never be handed back as a precondition. Not `local-<length>`
+ * alone: two different files of the same length then shared an etag, and every
+ * CAS against this backend said "unchanged". Every write goes through a temp
+ * file and a rename, so a rewrite always gets a new inode time.
+ */
+async function localStatEtag(target) {
+  const st = await fs.stat(target, { bigint: true }).catch((err) => {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+    throw err;
+  });
+  return st && st.isFile() ? `"local-${st.size}-${st.mtimeNs}"` : null;
+}
+
+/** The local-fs precondition check, shared by buffered and streamed writes and by deletes. Call inside the key lock. */
+async function localCheckPrecondition(target, key, { ifMatch, ifNoneMatch }) {
+  const current = await localStatEtag(target);
+  if (ifNoneMatch === "*" && current) throw new PreconditionFailedError(key, "object already exists");
+  if (ifMatch) {
+    if (!current) throw new PreconditionFailedError(key, "object does not exist");
+    if (ifMatch !== "*" && current !== ifMatch) throw new PreconditionFailedError(key, "etag mismatch");
+  }
 }
 
 async function localPutObject({ bucket, key, body, contentType, ifMatch = undefined, ifNoneMatch = undefined }) {
   const target = localPathFor(bucket, key);
   if (isStreamBody(body)) {
-    // Conditional writes compare against the existing bytes and are only ever
-    // small editor saves; a streamed body is an unconditional upload.
-    if (ifMatch || ifNoneMatch) throw new Error("local-fs storage: conditional writes need a buffered body");
-    return withLocalKeyLock(`${localBucket(bucket)}/${key}`, () => localPutStream(target, key, bucket, body, contentType));
+    // A streamed body may still carry a precondition (the workspace file API's
+    // If-None-Match / If-Match, workspace/versioned.mjs). Checked under the same
+    // per-key lock as the write, against the same content etag a buffered write
+    // compares, so the two paths answer the same question.
+    return withLocalKeyLock(`${localBucket(bucket)}/${key}`, async () => {
+      if (ifMatch || ifNoneMatch) await localCheckPrecondition(target, key, { ifMatch, ifNoneMatch });
+      return localPutStream(target, key, bucket, body, contentType);
+    });
   }
   const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
   const write = async () => {
-    if (ifMatch || ifNoneMatch) {
-      const existing = await fs.readFile(target).catch(() => null);
-      if (ifNoneMatch === "*" && existing) {
-        throw new PreconditionFailedError(key, "object already exists");
-      }
-      if (ifMatch) {
-        if (!existing) throw new PreconditionFailedError(key, "object does not exist");
-        if (localEtag(existing) !== ifMatch) {
-          throw new PreconditionFailedError(key, "etag mismatch");
-        }
-      }
-    }
+    if (ifMatch || ifNoneMatch) await localCheckPrecondition(target, key, { ifMatch, ifNoneMatch });
+    // Through a temp file and a rename, like a streamed write: a reader never
+    // sees half a file (2026-12-03: a concurrent GET read an empty object while
+    // `fs.writeFile` was still writing it), and the etag (localStatEtag) changes.
     await fs.mkdir(path.dirname(target), { recursive: true });
-    await fs.writeFile(target, buf);
-    // Content-addressed, not `local-<length>`: two different manifests of the
-    // same length shared an etag, which made every CAS against this backend a
-    // coin flip that usually said "unchanged".
-    return { key, bucket: localBucket(bucket), etag: localEtag(buf), contentType };
+    const tmp = `${target}.tmp-${crypto.randomUUID().slice(0, 12)}`;
+    try {
+      await fs.writeFile(tmp, buf, { flag: "wx" });
+      await fs.rename(tmp, target);
+    } catch (err) {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+    return { key, bucket: localBucket(bucket), etag: await localStatEtag(target), contentType };
   };
   // The lock key carries the bucket: two tenants can hold the same key, and
   // serialising them against each other would be wrong as well as slow.
@@ -178,14 +198,17 @@ async function localPutObject({ bucket, key, body, contentType, ifMatch = undefi
 async function localGetObject({ bucket, key }) {
   const target = localPathFor(bucket, key);
   try {
+    // The etag first, then the bytes: a write that lands in between makes the
+    // etag older than the bytes, so a CAS against it fails rather than passes.
+    const etag = await localStatEtag(target);
     const buf = await fs.readFile(target);
     return {
       Body: buf,
       ContentLength: buf.length,
       ContentType: "application/octet-stream",
       // Callers compare-and-swap against this, so it has to be the same
-      // function of the content that localPutObject checks.
-      ETag: localEtag(buf)
+      // function localPutObject checks (localStatEtag).
+      ETag: etag
     };
   } catch (err) {
     const e = new Error(`local-fs storage: object not found: ${key}`);
@@ -194,8 +217,11 @@ async function localGetObject({ bucket, key }) {
   }
 }
 
-async function localDeleteObject({ bucket, key }) {
-  return withLocalKeyLock(`${localBucket(bucket)}/${key}`, () => fs.rm(localPathFor(bucket, key), { force: true }));
+async function localDeleteObject({ bucket, key, ifMatch = undefined }) {
+  return withLocalKeyLock(`${localBucket(bucket)}/${key}`, async () => {
+    if (ifMatch) await localCheckPrecondition(localPathFor(bucket, key), key, { ifMatch });
+    return fs.rm(localPathFor(bucket, key), { force: true });
+  });
 }
 
 async function localListObjectsByPrefix({ bucket, prefix, maxItems = 5000 }) {
@@ -212,8 +238,10 @@ async function localListObjectsByPrefix({ bucket, prefix, maxItems = 5000 }) {
       } else if (entry.isFile()) {
         const key = path.relative(root, fullPath).split(path.sep).join("/");
         if (!prefix || key.startsWith(prefix)) {
-          const stat = await fs.stat(fullPath).catch(() => null);
-          if (stat) out.push({ key, sizeBytes: stat.size, etag: `local-${stat.size}`, lastModifiedMs: stat.mtimeMs });
+          const stat = await fs.stat(fullPath, { bigint: true }).catch(() => null);
+          // Same etag as a PUT / GET / HEAD of this object (localStatEtag), and whole
+          // milliseconds like a HEAD's `lastModified` — a version read here is handed back.
+          if (stat) out.push({ key, sizeBytes: Number(stat.size), etag: `"local-${stat.size}-${stat.mtimeNs}"`, lastModifiedMs: Number(stat.mtimeMs) });
           if (out.length >= maxItems) return;
         }
       }
@@ -493,11 +521,13 @@ export async function getObject({ at }) {
 export async function headObject({ at }) {
   const loc = requireLocation(at, "headObject");
   if (await localUseFallback()) {
-    const st = await fs.stat(localPathFor(loc.bucket, loc.key)).catch((err) => {
+    const st = await fs.stat(localPathFor(loc.bucket, loc.key), { bigint: true }).catch((err) => {
       if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
       throw err;
     });
-    return st && st.isFile() ? { sizeBytes: st.size, etag: `local-${st.size}`, lastModified: st.mtime } : null;
+    return st && st.isFile()
+      ? { sizeBytes: Number(st.size), etag: `"local-${st.size}-${st.mtimeNs}"`, lastModified: new Date(Number(st.mtimeMs)) }
+      : null;
   }
   const client = await getS3Client();
   try {
@@ -511,13 +541,20 @@ export async function headObject({ at }) {
 }
 
 /** @param {{ at: import("./location.mjs").ObjectLocation }} params */
-export async function deleteObject({ at }) {
+/**
+ * `ifMatch` (optional): delete only while the object still has that etag — a
+ * conditional delete (S3: `If-Match` on DeleteObject; measured on SeaweedFS 4.41
+ * and 4.53: 412 on a mismatch, 204 on a match). A mismatch throws a precondition
+ * failure (`isPreconditionFailed`). Without it, unchanged: an unconditional delete.
+ */
+export async function deleteObject({ at, ifMatch = undefined }) {
   const loc = requireLocation(at, "deleteObject");
-  if (await localUseFallback()) return localDeleteObject({ bucket: loc.bucket, key: loc.key });
+  if (await localUseFallback()) return localDeleteObject({ bucket: loc.bucket, key: loc.key, ifMatch });
   const client = await getS3Client();
   const command = new DeleteObjectCommand({
     Bucket: await resolveBucket(loc),
-    Key: loc.key
+    Key: loc.key,
+    ...(ifMatch ? { IfMatch: ifMatch } : {})
   });
   await client.send(command);
 }

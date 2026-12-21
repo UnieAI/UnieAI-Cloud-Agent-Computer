@@ -66,6 +66,19 @@ test("two callers' u1 write the same path and each reads back its own bytes", as
   assert.equal((await get(LEGACY, "u1", "notes.txt")).text, "copilot-bytes");
 });
 
+test("an upload reply never shows a namespaced caller its object key; the shared token's is unchanged", async () => {
+  const s = await put(STUDIO_KEY, "u1", "keys/a.txt", "studio");
+  const l = await put(LEGACY, "u1", "keys/a.txt", "legacy");
+  const sj = JSON.parse(s.text);
+  const lj = JSON.parse(l.text);
+  // Precondition: the field exists at all (else "absent" below proves nothing).
+  assert.equal(typeof lj.s3_key, "string", l.text);
+  assert.match(lj.s3_key, /u1/);
+  assert.ok(!("s3_key" in sj), s.text);
+  assert.doesNotMatch(s.text, /studio--|users\//, "no namespace prefix and no bucket layout");
+  assert.deepEqual(Object.keys(sj), Object.keys(lj).filter((k) => k !== "s3_key"), "otherwise the same reply");
+});
+
 test("on disk, the namespaced caller's bytes live under its own owner", async () => {
   assert.equal(String(await readFile("studio--u1", "notes.txt")), "studio-bytes");
   assert.equal(String(await readFile("u1", "notes.txt")), "copilot-bytes");

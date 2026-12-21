@@ -17,7 +17,13 @@ scripts/bundle-smoke.sh   # the bundle end to end (needs the two images built �
 The first two must be green. "Green" means 0 fail. Read the skip count too:
 standalone skips 12 (3 cross-repo contracts, the Docker round trip, the 7 real
 S3-mount tests, the real-NTFS junction test), with `COPILOT_V2_ROOT` it skips 9. A different number means a
-test started skipping silently.
+test started skipping silently. One more skip (13 / 10) is expected where
+`runtime/node_modules/unkernel` is not installed: the egress proxy's interop
+test runs unkernel's own Wisp client and skips, with that reason, without it.
+
+Green is judged on Linux. On macOS 12 host-specific tests fail and always have
+(host filer exposure, the workspace gid map, eight snapshot tests, two NFD stat
+tests); compare the failing NAMES with that list, not the count.
 
 `COPILOT_V2_ROOT` must be a checkout of what production runs (origin/ava, e.g.
 `~/worktrees/composer-desktop`), not the shared `~/service/copilot-v2`, which
@@ -52,6 +58,23 @@ a separate change, not something to do on the side.
   it before the server.
 - `deploy/compose/`: the single-host bundle. `docker/sandbox-template/`: a
   generic sandbox image for it.
+- `contract/version.mjs` (service + contract version), `contract/capabilities.mjs`
+  (`GET /v1/capabilities`), `contract/routes.mjs` + `scripts/export-contract.mjs`
+  → `contract/routes.json` at the repo root (the route table as a contract).
+- `cube/index.mjs`: backend selection, including named runtimes (`registerRuntime`,
+  with `traits` the pool reads through `runtimeTraits`, never by runtime name).
+- `shared/egress-policy.mjs`: a pure outbound-connection policy (always-denied
+  private/reserved CIDRs, FQDN allowlist, decided at connect time). Used by the
+  egress proxy.
+- `egress/`: the Wisp egress proxy (contract 1.2) for browser-hosted VMs:
+  `config.mjs` (env, strict), `tickets.mjs` (one-use HS256 tickets, replay set),
+  `websocket.mjs` (minimal RFC 6455 server), `wisp-codec.mjs`, `proxy.mjs`
+  (ticket route, upgrade handler, sessions, limits).
+- `pool/allocate-options.mjs`: what an allocate may ask for per caller (runtime,
+  per-sandbox quota). `pool/lifecycle-telemetry.mjs`: lifecycle events and caller
+  webhooks. `shared/metrics.mjs`: the per-caller `/metrics` series.
+- `runtime/packages/cac-client`: `@unieai/cac-client`, the server-side SDK.
+- `docs/integrating.md` (for a new caller), `docs/architecture.md`.
 
 ## Storage (P2)
 
@@ -86,6 +109,58 @@ a separate change, not something to do on the side.
   check that the route reads identity only through the door.
 - SSE and streaming responses do not go through `writeJson`. If one ever
   carries a user or session id, strip it by hand.
+- `CAC_CALLERS` is parsed strictly, at boot (`assertCallerRegistry`). A new
+  field goes into `CALLER_FIELDS`, gets validated, and is documented in
+  `docs/integrating.md`. Only hashes and the NAMES of secret variables are
+  configured, never a secret.
+- `legacy` is the shared token's caller id in logs, metrics and capabilities.
+
+## Contract 1.1: versions, runtimes, limits, webhooks
+
+- Rabi's production reads `/healthz`: add fields, never change or remove one.
+- A route added, removed or moved on/off the caller allowlist: run
+  `node scripts/export-contract.mjs`, review `contract/routes.json` as a contract
+  change and decide on `CONTRACT_VERSION` (minor: additive; major: anything a
+  caller can break on). `scripts/export-contract.test.mjs` fails until you do.
+- `features` in `/v1/capabilities` are derived (`FEATURE_PROBES` asks the route
+  table and the allowlist). Add a probe, not a hand-typed `true`.
+- A runtime registers with `registerRuntime(name, { create, status })`; `status()`
+  has no side effects. A full or down runtime throws a code in
+  `RUNTIME_CAPACITY_CODES`: only those trigger `runtime_fallback`. A test that
+  registers a runtime unregisters it.
+- Reuse is decided by `sameTarget` in `pool/manager.mjs` (machine, folder,
+  runtime). A new property that makes two sandboxes different goes there, not
+  into a parallel check.
+- A cap counts live sandboxes AND `_startingAll` placeholders, in the same
+  synchronous block as the placeholder is added. Prove it with two concurrent
+  allocations (see `pool/caller-limits.e2e.test.mjs`).
+- Lifecycle events go by the sandbox's namespace: legacy → the global
+  callback, unchanged; a namespaced caller → its own signed webhook, stripped
+  with `stripResponse`; never the other way round, never both.
+- `/metrics` label values come from closed sets (`legacy`, configured caller
+  ids, runtime names). The per-caller series are for the operator token only.
+
+## Contract 1.2: the egress proxy
+
+- Every outbound socket is decided on the RESOLVED address by
+  `shared/egress-policy.mjs`, and opened to that address (no second lookup).
+  Never connect by name, never let a ticket widen the always-denied ranges.
+- The ticket key is `EGRESS_TICKET_SECRET` and nothing else: a token signed
+  with `SANDBOX_JWT_SECRET` is an API credential, and tickets go to browsers.
+- The only way past the deny list in a test is `_setEgressTestHooks` (a
+  resolver, and a redirect for an `ip:port` the policy already allowed). It is
+  a function, not configuration; only `*.test.mjs` may name it (self-check
+  `egress-test-seam`). Do not add an env switch for it.
+- Reusable tickets (origin-bound, one session at a time, a new one replaces
+  the old) live until iat + `lim.life`; their byte totals and revocations are
+  in memory and lost on restart (documented, not a bug to "fix" with a file).
+- The replay set and session caps are per process. Do not run the proxy on
+  several replicas without moving them to a shared store.
+- New WebSocket routes go through the server's `upgrade` handler, which serves
+  `/v1/egress/wisp/` only and destroys everything else.
+- `log(level, event, payload)`: `ts`, `service`, `level`, `event` are the line's
+  own fields; a payload key with one of those names is renamed `payload_<key>`.
+  Name the lifecycle event `lifecycle_event`.
 
 ## Mistakes already made
 
@@ -126,6 +201,14 @@ a separate change, not something to do on the side.
 | The 2026-11-29 sync from copilot-v2 brought its restart adoption, which takes a container with NO instance label as its own (pre-label upgrade). On a dockerd shared with copilot-v2 production that container is copilot-v2's | Adoption and reaping select by instance label equality only (`selectOwnSandboxes`); an unlabeled container is neither adopted nor removed | `cube/sandbox-instance.test.mjs`, `cube/docker-adopt.test.mjs` |
 | A 3-way merge of `buildDockerRunArgs` kept the `instance` parameter from both sides: "Duplicate parameter name", and 45 test files failed to load | After a sync, `node --check` every merged file before running the suite | this file |
 | `harness-server.cjs` looked like part of the sandbox image, but it is copilot-v2's agent harness, built from its `runtime/apps/ava-local` | The sandbox template image belongs to the caller. CAC runs whatever `SANDBOX_DOCKER_IMAGE` says | this file |
+| `lifecycle.rejected` / `lifecycle.post_failed` were logged as `{ sandboxId, event }`; the payload's `event` replaced the line's, so those lines carried "start"/"close" as their event name and could never be found. The first webhook draft did the same through a spread | `log()` keeps its own fields; a colliding payload key becomes `payload_<key>` | `shared/log.test.mjs` |
+| Exec and process output was decoded chunk by chunk (`chunk.toString("utf8")`, `String(c)`): a CJK character or emoji split across two pipe reads reached the caller as two U+FFFD. Found by the client e2e; the same pattern was in five collectors (snapshot git output, dir-sync, env-capture, the ssh probe) | One `StringDecoder` per stream, flushed at exit (`exec/utf8-chunks.mjs`). Not covered by the rule (CAC's own child processes, `on("data")`): `cube/docker.mjs` dockerCmd, `cube/image-pin.mjs`, `snapshot/host-history.mjs`, `cube/filer-exposure.mjs` still decode per chunk | self-check `utf8-chunks`; `exec/utf8-chunks.test.mjs` (every split point), `cac-client` e2e |
+| An invalid `CAC_CALLERS` booted: it was parsed on the first request, outside the handler's try, so every authenticated request got an empty 200 | Parsed at boot (`assertCallerRegistry`), strictly | `shared/callers-boot.test.mjs` |
+| The workspace upload (and artifacts/persist) reply carried `s3_key`: a namespaced caller saw `users/<ns>--<id>/…`, its own prefix and the bucket layout, because `stripResponse` strips whole identity fields only | `withoutStorageKeys` drops `s3_key` for namespaced callers; the shared token's reply is untouched | `shared/callers-workspace.e2e.test.mjs` |
+| An exception before the handler's try (auth, the door) ended the response with no status: an EMPTY 200 | The server's catch writes a 500 error payload with the request id when no header was sent | `shared/callers-boot.test.mjs` |
+| With the dynamic CPU switch on, the tuner could lend a sandbox 2 × its base, past its caller's `per_sandbox.cpus` | The tuner takes a per-sandbox ceiling (`cpuCeilingFor`, from the namespace, so adopted sandboxes keep it) | `pool/cpu-tuner.test.mjs` |
+| `node --test <directory>` on Node 24 answered "Cannot find module": Node 24 takes files or globs, not a directory | Pass the files, or a quoted glob (`'…/cube/*.test.mjs'`) | this file |
+| The 2026-12-08 sync: both sides had added a `user` parameter to `buildDockerRunArgs` (CAC: the s3 mount uid; copilot-v2: an image override's user), each with its own `--user` push. The parameter conflicted, the two pushes merged silently, and docker takes the last flag | After a sync, every flag the merged `buildDockerRunArgs` pushes is pushed once; with the s3 driver the mount uid wins | `cube/host-mount-s3.test.mjs` ("one --user …") |
 
 ## Working on the shared machine
 

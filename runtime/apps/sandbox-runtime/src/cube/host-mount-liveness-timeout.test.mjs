@@ -3,12 +3,19 @@
 // FUSE 伺服器還活著但卡在 filer 時，opendir／stat 永遠不回；以前沒有上限，每一次配置都等到引擎 240 秒的硬上限。
 // 成對：卡住 → 在上限內以 workspace_tree_mount_dead 拒絕；正常 → 通過。單飛：同時 5 次只呼叫探測 1 次。
 // 卡住的探測不能讓掛載「永遠死」：恢復之後（過了 staleMs）新的探測要能說它活了。
-import test from "node:test";
+import test, { after } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 import { boundedProbe, createPreMountedHostMountManager, ProbeTimeoutError } from "./host-mount.mjs";
 
-const PRE_CFG = { mode: "host-premounted", mountRoot: "/mnt/ava", readyTimeoutMs: 1000, idleUnmountSec: 0, workspaceGid: null };
+const mountRoot = mkdtempSync(join(tmpdir(), "ava-mount-liveness-"));
+const bucket = "cm-agent-artifacts";
+const subpath = "users/u1/workspace";
+const PRE_CFG = { mode: "host-premounted", mountRoot, readyTimeoutMs: 1000, idleUnmountSec: 0, workspaceGid: null };
+after(() => rmSync(mountRoot, { recursive: true, force: true }));
 const never = () => new Promise(() => {});
 // 卡住的探測是 never-resolving promise：事件迴圈要有東西撐著，計時器才跑得到。
 const keepAlive = () => { const t = setInterval(() => {}, 1000); return () => clearInterval(t); };
@@ -16,7 +23,9 @@ const keepAlive = () => { const t = setInterval(() => {}, 1000); return () => cl
 function manager(isMountLive, extra = {}) {
   return createPreMountedHostMountManager({
     config: PRE_CFG,
-    probeMounts: async () => new Set(["/mnt/ava/cm-agent-artifacts"]),
+    // This fixture exercises liveness without running the host's workspace repair image.
+    image: null,
+    probeMounts: async () => new Set([join(mountRoot, bucket)]),
     isMountLive,
     probeTimeoutMs: 50,
     treeHealthOptions: { maxAgeMs: 0 },
@@ -29,7 +38,7 @@ test("opendir 永遠不回 → 約 50 ms 內以 workspace_tree_mount_dead 拒絕
   try {
     const m = manager(never);
     const t0 = Date.now();
-    await assert.rejects(m.acquire({ bucket: "cm-agent-artifacts", subpath: "users/u1/workspace" }), (err) => {
+    await assert.rejects(m.acquire({ bucket, subpath }), (err) => {
       assert.equal(err.code, "workspace_tree_mount_dead");
       assert.match(err.message, /did not answer within 50ms/);
       return true;
@@ -40,21 +49,18 @@ test("opendir 永遠不回 → 約 50 ms 內以 workspace_tree_mount_dead 拒絕
 
 test("對照：opendir 正常回 true → 通過", async () => {
   const m = manager(async () => true);
-  const hold = await m.acquire({ bucket: "cm-agent-artifacts", subpath: "users/u1/workspace" });
-  assert.equal(hold.mountPath, "/mnt/ava/cm-agent-artifacts/users/u1/workspace");
+  const hold = await m.acquire({ bucket, subpath });
+  assert.equal(hold.mountPath, join(mountRoot, bucket, subpath));
 });
 
 test("per-bucket 拓撲之外：樹的 stat 永遠不回 → 同樣是 workspace_tree_mount_dead，不是無限等", { timeout: 3000 }, async () => {
   const stop = keepAlive();
   try {
-    const m = createPreMountedHostMountManager({
-      config: PRE_CFG,
-      probeMounts: async () => new Set(["/mnt/ava"]),   // root topology: the mount serves /mnt/ava, the tree is a child
-      isMountLive: async () => true,
+    const m = manager(async () => true, {
+      probeMounts: async () => new Set([mountRoot]),   // root topology: the bucket is a child of the mount
       statPath: never,
-      probeTimeoutMs: 50,
     });
-    await assert.rejects(m.acquire({ bucket: "cm-agent-artifacts", subpath: "users/u1/workspace" }), (err) => {
+    await assert.rejects(m.acquire({ bucket, subpath }), (err) => {
       assert.equal(err.code, "workspace_tree_mount_dead");
       return true;
     });
@@ -66,7 +72,7 @@ test("單飛：同一路徑同時 5 次，探測只被呼叫 1 次（卡住的 o
   try {
     let calls = 0;
     const probe = boundedProbe(() => { calls += 1; return never(); }, { timeoutMs: 50 });
-    const results = await Promise.allSettled([1, 2, 3, 4, 5].map(() => probe("/mnt/ava/x")));
+    const results = await Promise.allSettled([1, 2, 3, 4, 5].map(() => probe(join(mountRoot, "x"))));
     assert.equal(calls, 1);
     assert.ok(results.every((r) => r.status === "rejected" && r.reason instanceof ProbeTimeoutError));
   } finally { stop(); }

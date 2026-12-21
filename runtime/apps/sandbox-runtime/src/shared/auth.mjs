@@ -1,4 +1,4 @@
-import { callerForToken, loadCallers } from "./callers.mjs";
+import { matchCallerKey, loadCallers } from "./callers.mjs";
 import crypto from "node:crypto";
 
 import { config } from "../config.mjs";
@@ -103,9 +103,12 @@ export function verifyInternalToken(req, { expectedSessionId = null } = {}) {
   }
 
   // A namespaced caller's own key (shared/callers.mjs). Its identity is
-  // rewritten into its namespace by the server before any route runs.
-  const caller = callerForToken(supplied, callers);
-  if (caller) return { ok: true, caller };
+  // rewritten into its namespace by the server before any route runs. An
+  // expired key (rotation) is refused with its own reason, so the caller's
+  // operator sees "rotate", not "wrong key".
+  const match = matchCallerKey(supplied, callers);
+  if (match?.expired) return { ok: false, reason: "key_expired" };
+  if (match) return { ok: true, caller: match.caller };
 
   // JWT path — useful when llm-runtime mints per-request tokens carrying
   // tenant context. **只有 SANDBOX_JWT_SECRET 有設才收**，見檔頭：拿共用的

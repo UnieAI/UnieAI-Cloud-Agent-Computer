@@ -957,13 +957,23 @@ test("createSandbox: host mount mode turns no-new-privileges ON by default", asy
   // It BREAKS every in-guest sandbox (setuid fusermount is how uid 1000 reaches
   // CAP_SYS_ADMIN) and is therefore opt-in there. With the mount gone from the
   // guest there is no setuid escalation left to preserve.
-  const { runner, calls } = makeRecorder();
-  const client = createDockerClient({
-    dockerRunner: runner, workspaceMountMode: "host", hostMount: makeFakeHostMount(),
-  });
-  await client.createSandbox({ workspaceMountPath: "/mnt/agent-fs/users/u1/workspace" });
-  const run = calls.find((c) => c.args[0] === "run");
-  assert.ok(run.args.includes("no-new-privileges"), run.args.join(" "));
+  //
+  // "By default" means: with SANDBOX_NO_NEW_PRIVILEGES unset. config.mjs loads the
+  // checkout's .env on import, so a developer's SANDBOX_NO_NEW_PRIVILEGES=0 would
+  // otherwise decide this test's result. Clear it for the duration and restore it.
+  const ambient = process.env.SANDBOX_NO_NEW_PRIVILEGES;
+  delete process.env.SANDBOX_NO_NEW_PRIVILEGES;
+  try {
+    const { runner, calls } = makeRecorder();
+    const client = createDockerClient({
+      dockerRunner: runner, workspaceMountMode: "host", hostMount: makeFakeHostMount(),
+    });
+    await client.createSandbox({ workspaceMountPath: "/mnt/agent-fs/users/u1/workspace" });
+    const run = calls.find((c) => c.args[0] === "run");
+    assert.ok(run.args.includes("no-new-privileges"), run.args.join(" "));
+  } finally {
+    if (ambient !== undefined) process.env.SANDBOX_NO_NEW_PRIVILEGES = ambient;
+  }
 });
 
 test("createSandbox: in-guest mode keeps no-new-privileges OFF by default", async () => {

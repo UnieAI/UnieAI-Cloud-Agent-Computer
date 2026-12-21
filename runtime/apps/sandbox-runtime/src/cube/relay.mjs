@@ -24,6 +24,7 @@
 import { redactedWriteRefusal } from "../../../../packages/ava-local-protocol/src/redaction.mjs";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
+import { win32 } from "node:path";
 
 import { log } from "../shared/log.mjs";
 import { SandboxError } from "../shared/error.mjs";
@@ -240,9 +241,18 @@ export function createRelayClient({
     // Outside the workspace it is NOT passed through: that path still goes to
     // `workspacePath`, which either contains it or refuses it below.
     const abs = String(requested ?? "").trim();
+    const base = workspacePath(root, "");
+    if (/^[A-Za-z]:[\\/]/.test(abs) && base) {
+      const relative = win32.relative(base, abs);
+      if (win32.isAbsolute(relative) || relative === ".." || relative.startsWith("..\\")) {
+        throw new SandboxError("workspace_escape", "Windows path is outside the selected workspace.", 400);
+      }
+      // Resolve through the same spelling the app and engine use for approval.
+      return workspacePath(base, relative);
+    }
     if (abs.startsWith("/") && root) {
-      const base = String(root).replace(/\/+$/, "");
-      if (abs === base || abs.startsWith(`${base}/`)) return abs;
+      const prefix = String(root).replace(/\/+$/, "");
+      if (abs === prefix || abs.startsWith(`${prefix}/`)) return abs;
     }
     const p = workspacePath(root, requested);
     if (p === null) {

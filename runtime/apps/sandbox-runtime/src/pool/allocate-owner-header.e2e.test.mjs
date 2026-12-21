@@ -11,6 +11,11 @@ process.env.SANDBOX_USER_MAX_ACTIVE = "0";
 process.env.SANDBOX_POOL_TOTAL_MAX = "100";
 process.env.SANDBOX_ALLOW_ANONYMOUS_FILER = "1";
 process.env.AGENT_WORKSPACE_S3 = "1";
+// The fake backend only checks routing and inventory. Never probe the deployment's filer or start a Docker helper.
+process.env.SANDBOX_WORKSPACE_MOUNT = "in-guest";
+process.env.WEED_S3_ENDPOINT = "";
+delete process.env.SANDBOX_DOCKER_IMAGE;
+delete process.env.SANDBOX_DOCKER_NETWORK;
 
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
@@ -18,13 +23,19 @@ import assert from "node:assert/strict";
 const cube = await import("../cube/index.mjs");
 let ctr = 0;
 const seenOwners = [];
+let blockedListings = 0;
 cube.setBackend({
   createSandbox: async ({ userId, sessionId, workspaceOwner }) => {
     seenOwners.push(workspaceOwner);
     return { sandboxId: `oh-${++ctr}`, workspaceId: `ws-${ctr}`, workspaceDir: "/tmp/oh", userId, sessionId };
   },
+  listFiles: async () => {
+    blockedListings++;
+    return new Promise(() => {});
+  },
   destroySandbox: async () => undefined,
 });
+
 const { server } = await import("../server.mjs");
 server.listen(0, "127.0.0.1");
 const { releaseSandbox } = await import("./manager.mjs");
@@ -44,6 +55,17 @@ const post = (body, userId, owner) => fetch(`${base}/v1/sandboxes`, {
   },
   body: JSON.stringify(body),
   signal: AbortSignal.timeout(5_000),
+});
+
+test("cold allocation returns even when the filesystem inventory cannot finish", async () => {
+  const response = await post({ user_id: "slow-tree", session_id: "cold-tree", workspace_mode: "user" }, "slow-tree");
+  assert.equal(response.status, 200);
+  const sandbox = await response.json();
+  try {
+    assert.equal(blockedListings, 0, "allocation does not start a recursive directory scan");
+  } finally {
+    await releaseSandbox(sandbox.sandbox_id);
+  }
 });
 
 test("allocate: a shared owner in the header alone mounts the shared prefix, not the personal one", { timeout: 20_000 }, async () => {

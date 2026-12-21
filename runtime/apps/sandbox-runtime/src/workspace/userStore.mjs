@@ -57,6 +57,8 @@ import { PreconditionFailedError, putObject, getObject, headObject, deleteObject
 import { tenantRoot, tenantObjectLocation, tenantWorkspaceLocation } from "./tenant-store.mjs";
 import { log } from "../shared/log.mjs";
 import { skillInstallSlugOf } from "./skill-install-path.mjs";
+import { createWorkspaceScanCache } from "./scan-cache.mjs";
+import { versionToken } from "./version-token.mjs";
 
 const MANIFEST_VERSION = 1;
 
@@ -405,8 +407,13 @@ async function announceObjectChange(at, op) {
  * `body` may be a Buffer/string or, for a large upload, a stream — then
  * `contentLength` is required (S3 cannot sign a PutObject of unknown length)
  * and a conditional write is refused (it compares bytes it would have to buffer).
+ *
+ * `storageCondition` (optional, workspace/versioned.mjs): a precondition handed to
+ * the store as is — `{ ifNoneMatch: "*" }` (create only) or `{ ifMatch: <store etag> }`.
+ * A mismatch throws a precondition failure. Ignored when `expectedSha256` is given.
+ * Returns the store's answer (`{ etag }`).
  */
-export async function writeFile(owner, relPath, body, contentType, { expectedSha256, contentLength } = {}) {
+export async function writeFile(owner, relPath, body, contentType, { expectedSha256, contentLength, storageCondition } = {}) {
   if (isProtectedRelPath(relPath)) throw new ProtectedPathError(relPath, "overwritten");
   // Writes ALWAYS go to the new key. A platform path that still has a legacy
   // twin is then shadowed by this one on read, which is the intended precedence
@@ -427,14 +434,19 @@ export async function writeFile(owner, relPath, body, contentType, { expectedSha
     ifMatch = object?.ETag;
     if (!ifMatch) throw new Error("storage does not provide a version for conditional writes");
   }
-  await putObject({
+  const storeCondition = ifMatch
+    ? { ifMatch }
+    : storageCondition?.ifNoneMatch === "*" ? { ifNoneMatch: "*" }
+      : storageCondition?.ifMatch ? { ifMatch: storageCondition.ifMatch } : {};
+  const stored = await putObject({
     at: fileLocation(owner, relPath),
-    ...(ifMatch ? { ifMatch } : {}),
+    ...storeCondition,
     body,
     ...(contentLength !== undefined ? { contentLength } : {}),
     contentType: contentType || "application/octet-stream",
   });
   await announceObjectChange(fileLocation(owner, relPath), "write");
+  return stored;
 }
 
 export async function readFile(owner, relPath) {
@@ -453,10 +465,14 @@ export async function readFile(owner, relPath) {
   }
 }
 
-export async function deleteFile(owner, relPath) {
+/**
+ * `ifMatch` (optional, workspace/versioned.mjs): delete only while the object still has
+ * that store etag; a mismatch throws a precondition failure and nothing is deleted.
+ */
+export async function deleteFile(owner, relPath, { ifMatch } = {}) {
   if (isProtectedRelPath(relPath)) throw new ProtectedPathError(relPath, "deleted");
   const at = fileLocation(owner, relPath);
-  await deleteObject({ at });
+  await deleteObject({ at, ...(ifMatch ? { ifMatch } : {}) });
   // A delete must also clear the legacy twin, or the dual-read above would
   // resurrect the file the user just removed.
   const legacy = legacyFileLocation(owner, relPath);
@@ -652,7 +668,7 @@ export async function statWorkspacePath(owner, relPath, { live = true } = {}) {
   if (!heavy) {
     for (const cand of candidates) {
       const file = await headFileAnyLocation(owner, cand);
-      if (file) return { type: "file", size: file.sizeBytes, mtimeMs: 0 };
+      if (file) return { type: "file", size: file.sizeBytes, mtimeMs: 0, etag: versionToken(file) };
     }
   }
   for (const cand of candidates) {
@@ -679,15 +695,18 @@ async function hasObjectsUnder(owner, rel) {
   return false;
 }
 
-/**
- * Build a manifest by listing ACTUAL S3 objects under the owner prefix — the
- * source of truth for a FUSE/weed-mounted workspace, where bash + uploads write
- * bytes straight to S3 at their logical path and the legacy `.manifest.json`
- * index is never updated. Returns the same `{version,userId,updatedAt,entries}`
- * shape as loadManifest so the panel's tree builder is unchanged; the app layer
- * still applies its own hides/virtual-folder surfacing on top.
- */
-export async function listWorkspaceManifest(owner) {
+const workspaceScans = createWorkspaceScanCache(walkSkippingHeavyDirs);
+
+export function workspaceScan(owner, options) {
+  return workspaceScans.get(tenantWorkspaceLocation(owner), options);
+}
+
+export function invalidateWorkspaceScan(owner) {
+  workspaceScans.invalidate(tenantWorkspaceLocation(owner));
+}
+
+/** List the live S3/FUSE files and add the virtual platform folders for the panel. */
+export async function listWorkspaceManifest(owner, { fresh = true } = {}) {
   // Both listings are scoped by the same location type as every write: the
   // prefix and the bucket come out of one `owner`, so a tenant cannot list into
   // another's bucket even when their collapsed prefixes are identical strings.
@@ -703,7 +722,7 @@ export async function listWorkspaceManifest(owner) {
   // **走樹，不要扁平列舉。** 見 `walkSkippingHeavyDirs` 的說明：扁平列舉會把
   // 上限花在 node_modules 裡面，然後字典序排在它後面的每一個檔案安靜消失。
   const [ws, plat] = await Promise.all([
-    walkSkippingHeavyDirs(wsAt),
+    workspaceScan(owner, { fresh }),
     walkSkippingHeavyDirs(platAt).catch(() => ({ objs: [], dirs: [], truncated: false, scanned: 0 })),
   ]);
   const objs = [];
@@ -740,7 +759,9 @@ export async function listWorkspaceManifest(owner) {
     // `mtimeMs` 刻意留 0（引擎用 size＋mtimeMs 算版本，見 statWorkspacePath）；
     // 真正的最後修改時間放在 `modifiedMs`，只給「最近修改」排序用。
     const modifiedMs = Number(o?.lastModifiedMs);
-    entries[rel] = { size: Number(o?.sizeBytes || 0), mtimeMs: 0, ...(Number.isFinite(modifiedMs) && modifiedMs > 0 ? { modifiedMs } : {}) };
+    // `etag`: this object's version token (workspace/version-token.mjs — the same
+    // function stat and a write's reply use), for If-Match. Additive.
+    entries[rel] = { size: Number(o?.sizeBytes || 0), mtimeMs: 0, ...(Number.isFinite(modifiedMs) && modifiedMs > 0 ? { modifiedMs } : {}), etag: versionToken(o) };
   }
   // 走樹時看到的子前綴 = 資料夾，**包含沒有任何檔案的空資料夾**。扁平列舉只能
   // 靠 SeaweedFS 的 trailing-slash 標記推出它們；delimiter 列舉直接就有。

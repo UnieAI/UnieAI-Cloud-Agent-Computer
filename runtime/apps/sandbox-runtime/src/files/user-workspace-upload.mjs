@@ -25,6 +25,7 @@ import { config } from "../config.mjs";
 import { isPreconditionFailed } from "../../../../packages/storage-engine/src/index.mjs";
 import { writeFile, deleteFile, fileKey, updateManifest, ownerKind } from "../workspace/userStore.mjs";
 import { toWorkspaceRelativePath } from "../workspace/guard.mjs";
+import { checkAndWrite, currentVersion, readConditions } from "../workspace/versioned.mjs";
 import { isMemoryPath, notifyMemoryChange } from "../workspace/memorySync.mjs";
 import { notifySkillChange, skillNameOf } from "../workspace/skillSync.mjs";
 import { SandboxError } from "../shared/error.mjs";
@@ -128,10 +129,14 @@ export async function handleUserWorkspaceUpload({ userId, owner, req, url }) {
     throw new SandboxError("payload_too_large", `Upload exceeds ${USER_UPLOAD_MAX_BYTES} bytes`, 413);
   }
   const mustBuffer = conditional || isMemoryPath(relPath) || !!skillNameOf(relPath);
+  // If-None-Match / If-Match (workspace/versioned.mjs): checked against the object's
+  // version token under a per-key lock, then enforced by the store itself. Not on the
+  // sha256 route (`file-conditional`), which keeps its own precondition unchanged.
+  const cond = conditional ? null : readConditions(req.headers);
   if (declared !== null && declared > 0 && !mustBuffer) {
     // 空間上限：宣告的大小在 header 就知道，**傳之前**就比對剩餘空間（不等傳完才失敗）。
     await quotaService.check({ owner: ownerKey, relPath, incomingBytes: declared });
-    return await streamUpload({ userId, ownerKey, relPath, req, declared });
+    return await streamUpload({ userId, ownerKey, relPath, req, declared, cond });
   }
   // Buffered from here on: refuse up front rather than read a body we will reject.
   if (declared !== null && declared > MAX_UPLOAD_BYTES) {
@@ -170,10 +175,15 @@ export async function handleUserWorkspaceUpload({ userId, owner, req, url }) {
   if (url.pathname.endsWith("file-conditional") && (typeof expectedSha256 !== "string" || !/^[a-f0-9]{64}$/.test(expectedSha256))) {
     throw new SandboxError("bad_request", "conditional writes require a content hash", 400);
   }
-  try { await writeFile(ownerKey, relPath, body, contentType, { expectedSha256 }); }
-  catch (error) {
-    if (isPreconditionFailed(error)) throw new SandboxError("file_conflict", "File changed since it was opened", 409);
-    throw error;
+  let etag = null;
+  if (cond) {
+    etag = await checkAndWrite({ owner: ownerKey, rel: relPath, cond, write: (storageCondition) => writeFile(ownerKey, relPath, body, contentType, { storageCondition }) });
+  } else {
+    try { await writeFile(ownerKey, relPath, body, contentType, { expectedSha256 }); }
+    catch (error) {
+      if (isPreconditionFailed(error)) throw new SandboxError("file_conflict", "File changed since it was opened", 409);
+      throw error;
+    }
   }
 
   // NFC/NFD twin cleanup: this write is NFC-normalized (guard.mjs), but a bash
@@ -231,14 +241,23 @@ export async function handleUserWorkspaceUpload({ userId, owner, req, url }) {
     sha256,
     s3_key: fileKey(ownerKey, relPath),
     content_type: contentType,
+    // The version token of what was just written (If-Match on the next write). Additive.
+    etag: etag ?? await tokenAfterWrite(ownerKey, relPath),
   };
 }
 
+/** Best effort: the object's token right after an unconditional write (one HEAD); null if it cannot be read. */
+async function tokenAfterWrite(owner, relPath) {
+  try { return (await currentVersion(owner, relPath))?.token ?? null; } catch { return null; }
+}
+
 /** The streaming half of handleUserWorkspaceUpload — same result shape. */
-async function streamUpload({ userId, ownerKey, relPath, req, declared }) {
+async function streamUpload({ userId, ownerKey, relPath, req, declared, cond = null }) {
   const contentType = req.headers["content-type"] || "application/octet-stream";
   const { body, stats } = meteredBody(req, declared);
-  await writeFile(ownerKey, relPath, body, contentType, { contentLength: declared });
+  const etag = cond
+    ? await checkAndWrite({ owner: ownerKey, rel: relPath, cond, write: (storageCondition) => writeFile(ownerKey, relPath, body, contentType, { contentLength: declared, storageCondition }) })
+    : (await writeFile(ownerKey, relPath, body, contentType, { contentLength: declared }), null);
   // The storage write only completes after the generator finished cleanly, so a
   // missing hash here means the stream was cut short without an error surfacing.
   if (!stats.sha256) throw new SandboxError("bad_request", "upload did not complete", 400);
@@ -262,5 +281,6 @@ async function streamUpload({ userId, ownerKey, relPath, req, declared }) {
     sha256: stats.sha256,
     s3_key: fileKey(ownerKey, relPath),
     content_type: contentType,
+    etag: etag ?? await tokenAfterWrite(ownerKey, relPath),
   };
 }

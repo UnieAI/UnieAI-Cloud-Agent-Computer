@@ -1,7 +1,7 @@
 /**
  * artifacts/persist.mjs — Workspace → S3 sweep.
  *
- * Diff workspace against the baseline manifest taken at allocate time,
+ * Diff workspace against the baseline manifest taken before its first mutation,
  * upload changed/new files to S3 via packages/storage-engine, return signed
  * URLs that the client can use even after the sandbox is destroyed.
  */
@@ -11,27 +11,57 @@ import path from "node:path";
 
 import { putObject, getSignedUrl } from "../../../../packages/storage-engine/src/index.mjs";
 
-import { tenantObjectLocation } from "../workspace/tenant-store.mjs";
+import { tenantObjectLocation, tenantWorkspaceLocation } from "../workspace/tenant-store.mjs";
+import { invalidateWorkspaceScan, workspaceScan } from "../workspace/userStore.mjs";
 
-import { config } from "../config.mjs";
+import { config, liveWorkspaceMode } from "../config.mjs";
 import { getBackend } from "../cube/index.mjs";
 import { getActive } from "../pool/manager.mjs";
 import { walkWorkspace, diffAgainstBaseline, safeArtifactKey } from "../files/walk.mjs";
 import { SandboxError } from "../shared/error.mjs";
 import { log } from "../shared/log.mjs";
 
-const baselines = new Map(); // sandboxId -> baseline array
+const baselines = new WeakMap(); // Releasing a sandbox also releases its baseline.
 
-export async function captureBaseline(sandboxId) {
-  const baseline = await walkWorkspace(sandboxId, "/");
-  baselines.set(sandboxId, baseline);
-  return baseline;
+function liveOwner(entry) {
+  return !entry.machineKind && entry.workspaceMode === "user" && liveWorkspaceMode()
+    ? entry.workspaceOwner : null;
 }
 
-export function clearBaseline(sandboxId) {
-  baselines.delete(sandboxId);
+async function scanArtifacts(entry, owner, { fresh = false } = {}) {
+  if (!owner) return walkWorkspace(entry.sandboxId, "/", { strict: true });
+  const prefix = tenantWorkspaceLocation(owner).key;
+  const scan = await workspaceScan(owner, { fresh });
+  if (scan.truncated) throw new Error("workspace scan exceeded its listing budget");
+  return scan.objs.flatMap(({ key, sizeBytes, lastModifiedMs, etag }) =>
+    key.startsWith(prefix) && key !== prefix && !key.endsWith("/")
+      ? [{ path: `/${key.slice(prefix.length)}`, size: sizeBytes, mtimeMs: lastModifiedMs, etag }]
+      : []);
 }
 
+export async function prepareArtifactBaseline(sandboxId) {
+  const entry = getActive(sandboxId);
+  if (entry.machineKind === "local") return;
+  const owner = liveOwner(entry);
+  let baseline = baselines.get(entry);
+  if (!baseline) {
+    // Use the connected workspace's existing scan, including a scan still in flight.
+    // A slow or failed inventory must never take the execution endpoint offline.
+    let timer;
+    const deadline = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), 5_000);
+      timer.unref?.();
+    });
+    baseline = Promise.race([scanArtifacts(entry, owner), deadline]).catch(() => null).finally(() => clearTimeout(timer))
+      .then((result) => {
+        if (!result) log("warn", "baseline.capture_failed", { sandboxId });
+        return result;
+      });
+    baselines.set(entry, baseline);
+  }
+  await baseline;
+  if (owner) invalidateWorkspaceScan(owner);
+}
 function inferContentType(filename) {
   const lower = String(filename || "").toLowerCase();
   if (lower.endsWith(".json")) return "application/json";
@@ -47,8 +77,12 @@ export async function persistArtifacts({ sandboxId, userId, sessionId } = {}) {
   const entry = getActive(sandboxId);
   const effectiveUserId = userId || entry.userId;
   const effectiveSessionId = sessionId || entry.sessionId;
-  const baseline = baselines.get(sandboxId) || [];
-  const current = await walkWorkspace(sandboxId, "/");
+  const pending = baselines.get(entry);
+  if (!pending) return { artifacts: [], skipped: [] };
+  const baseline = await pending;
+  // Treat an incomplete baseline as unavailable, never as an empty workspace.
+  if (!baseline) throw new SandboxError("baseline_unavailable", "Pre-write workspace scan did not complete", 503);
+  const current = await scanArtifacts(entry, liveOwner(entry), { fresh: true });
   const changed = diffAgainstBaseline(current, baseline);
 
   const backend = getBackend(sandboxId);
@@ -116,8 +150,4 @@ export async function persistArtifacts({ sandboxId, userId, sessionId } = {}) {
   });
 
   return { artifacts, skipped };
-}
-
-export function getBaselineCount(sandboxId) {
-  return (baselines.get(sandboxId) || []).length;
 }

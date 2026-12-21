@@ -24,6 +24,7 @@
 import { getBackend } from "../cube/index.mjs";
 import { isLocalMachineSandbox } from "../pool/machine-kind.mjs";
 import { log } from "../shared/log.mjs";
+import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 import { updateManifest, SKIP_WRITE } from "./userStore.mjs";
 
 const DEBOUNCE_MS = 500;
@@ -45,10 +46,12 @@ function runFind(sandboxId) {
           timeoutMs: 15_000,
         });
         let out = "";
+        // One stream: a CJK directory name cut between two chunks must not be written to the manifest as U+FFFD.
+        const outText = chunkDecoder();
         handle.on("stdout", (c) => {
-          out += String(c);
+          out += outText.write(c);
         });
-        handle.on("exit", ({ error }) => (error ? reject(new Error(error)) : resolve(out)));
+        handle.on("exit", ({ error }) => (error ? reject(new Error(error)) : resolve(out + outText.end())));
         handle.on("error", reject);
       } catch (err) {
         reject(err);

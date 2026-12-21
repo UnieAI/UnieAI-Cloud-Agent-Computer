@@ -48,6 +48,25 @@
  * being atomic, which it is not either). kubelet's GC is disk-pressure
  * triggered, not continuous, so a reconcile-interval-scale window here is not
  * the same shape of risk as leaving the image unprotected between deploys.
+ *
+ * ONE PIN PER INSTANCE (2026-12-03). The name used to be the bare
+ * `ava-sandbox-image-pin` for every deployment. Two sandbox-runtimes on one
+ * dockerd (copilot-v2's in-tree runtime and CAC side by side, the cut-over
+ * topology) each reconciled THAT name against their OWN image, so each tick
+ * `rm -f`'d the other's pin: at any moment only one of the two sandbox images
+ * was protected, and the other was free for kubelet's GC (the 2026-11 incident
+ * in the Rabi CLAUDE.md is exactly an unprotected sandbox image being GC'd).
+ * The name is now `ava-sandbox-image-pin-<SANDBOX_INSTANCE>`
+ * (`pinContainerName`), labelled `ava.image-pin.instance=<instance>`.
+ *
+ * Upgrading: the pre-upgrade pin keeps the bare name. After this instance's
+ * own pin exists and holds the current id (created FIRST, so the image is
+ * never unprotected in between), the bare-named pin is removed only when it
+ * is this instance's leftover — it has no instance label (made by old code)
+ * AND it was made for our image TAG (`ava.image-pin.for`, which old code
+ * always set). Holding the same image id is not enough: a neighbour may run
+ * that id under its own tag. Any other bare-named pin is a not-yet-upgraded
+ * neighbour's protection and is left alone (`migrateLegacyPin`).
  */
 
 import { log } from "../shared/log.mjs";
@@ -57,8 +76,28 @@ import { log } from "../shared/log.mjs";
  * of the env var name; the two are cross-checked by image-pin.test.mjs. */
 const DEFAULT_IMAGE = "cm-agent-sandbox:weed-mount";
 
-/** One pin, process-wide — not one per image tag, see header. */
+/**
+ * The pre-2026-12-03 name, shared by every instance (see header, ONE PIN PER
+ * INSTANCE). Still exported: the upgrade migration removes it, and the release
+ * guard (lib/ship/sandbox-image-guard.mjs) names it in its fix commands.
+ */
 export const PIN_CONTAINER_NAME = "ava-sandbox-image-pin";
+export const LEGACY_PIN_CONTAINER_NAME = PIN_CONTAINER_NAME;
+export const PIN_INSTANCE_LABEL_KEY = "ava.image-pin.instance";
+
+/** Same default and rule as cube/docker.mjs `resolveSandboxInstance` (cross-checked by image-pin.test.mjs). */
+const INSTANCE_OK = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
+const DEFAULT_INSTANCE = "cac";
+export function pinInstance(env = process.env) {
+  const raw = String(env?.SANDBOX_INSTANCE ?? "").trim() || DEFAULT_INSTANCE;
+  // An invalid value already fails the boot (server.mjs → resolveSandboxInstance); never build a docker name from it.
+  return INSTANCE_OK.test(raw) ? raw : DEFAULT_INSTANCE;
+}
+
+/** One pin per instance — not one per image tag, see header. */
+export function pinContainerName(instance = pinInstance()) {
+  return `${PIN_CONTAINER_NAME}-${instance}`;
+}
 
 /**
  * The identifying label. Deliberately NOT `unieai.sandbox` (any value) — see
@@ -155,17 +194,41 @@ async function removePin(name, runner) {
  * / S3_ENDPOINT — see docker/cm-agent-sandbox/README.md — none of which this
  * container has).
  */
-async function createPin({ name, image, imageId, runner }) {
+async function createPin({ name, image, imageId, instance, runner }) {
   return runner({
     args: [
       "create",
       "--name", name,
       "--label", `${PIN_LABEL_KEY}=${PIN_LABEL_VALUE}`,
       "--label", `ava.image-pin.for=${image}`,
+      "--label", `${PIN_INSTANCE_LABEL_KEY}=${instance}`,
       "--entrypoint", "/bin/true",
       imageId,
     ],
   });
+}
+
+/**
+ * The bare-named pin from before ONE PIN PER INSTANCE (see header): remove it
+ * only when it is ours — no instance label (old code made it) AND it was made
+ * for our tag. Called only after our own pin holds the
+ * current id, so the image stays protected throughout. Another instance's
+ * bare-named pin (a neighbour that has not upgraded yet) is left alone.
+ */
+async function migrateLegacyPin({ image, currentId, instance, runner }) {
+  const { code, stdout } = await runner({
+    args: ["inspect", "--format", `{{.Image}}|{{index .Config.Labels "${PIN_INSTANCE_LABEL_KEY}"}}|{{index .Config.Labels "ava.image-pin.for"}}`, LEGACY_PIN_CONTAINER_NAME],
+  });
+  if (code !== 0) return "none";
+  const [, legacyInstance = "", legacyFor = ""] = String(stdout).trim().split("|");
+  const noValue = (v) => !v || v === "<no value>";
+  if (!noValue(legacyInstance) && legacyInstance !== instance) return "kept_other_instance";
+  // Ours = made for OUR tag (old code always set ava.image-pin.for). The same image id alone is not enough: a neighbour
+  // may run the same id under its own tag, and its bare-named pin must outlive us (our pin goes when this instance does).
+  if (legacyFor !== image) return "kept_other_image";
+  await removePin(LEGACY_PIN_CONTAINER_NAME, runner);
+  log("info", "sandbox.image_pin_migrated", { from: LEGACY_PIN_CONTAINER_NAME, to: pinContainerName(instance), imageId: currentId });
+  return "removed";
 }
 
 /**
@@ -178,7 +241,8 @@ async function createPin({ name, image, imageId, runner }) {
  */
 export async function ensureImagePin({
   image = process.env.SANDBOX_DOCKER_IMAGE || DEFAULT_IMAGE,
-  name = PIN_CONTAINER_NAME,
+  instance = pinInstance(),
+  name = pinContainerName(instance),
   runner = defaultDockerRunner,
 } = {}) {
   const currentId = await inspectImageId(image, runner);
@@ -191,8 +255,10 @@ export async function ensureImagePin({
   }
 
   const pinnedId = await inspectPinnedImageId(name, runner);
+  // Our own pin holds the current id from here on; only then is the bare-named one considered (header: Upgrading).
+  const migrate = async () => (name === LEGACY_PIN_CONTAINER_NAME ? "none" : migrateLegacyPin({ image, currentId, instance, runner }));
   if (pinnedId === currentId) {
-    return { ok: true, action: "kept", image, imageId: currentId };
+    return { ok: true, action: "kept", image, imageId: currentId, name, legacy: await migrate() };
   }
 
   if (pinnedId) {
@@ -202,18 +268,20 @@ export async function ensureImagePin({
     await removePin(name, runner);
   }
 
-  const { code, stderr } = await createPin({ name, image, imageId: currentId, runner });
+  const { code, stderr } = await createPin({ name, image, imageId: currentId, instance, runner });
   if (code !== 0) {
+    // The bare-named pin (if any) is NOT touched on this path: it may be the only protection the image has.
     log("warn", "sandbox.image_pin_failed", { image, imageId: currentId, detail: firstLine(stderr) });
-    return { ok: false, action: "create_failed", image, imageId: currentId };
+    return { ok: false, action: "create_failed", image, imageId: currentId, name };
   }
 
   log("info", pinnedId ? "sandbox.image_pin_replaced" : "sandbox.image_pinned", {
     image,
     imageId: currentId,
+    name,
     previousImageId: pinnedId ?? null,
   });
-  return { ok: true, action: pinnedId ? "replaced" : "created", image, imageId: currentId };
+  return { ok: true, action: pinnedId ? "replaced" : "created", image, imageId: currentId, name, legacy: await migrate() };
 }
 
 let pinTimer = null;

@@ -255,6 +255,13 @@ const DEVICE_OPS = ["deviceList", "deviceEnroll", "machineSelect", "sessionAutho
 const AGENT_READ_OPS = ["pluginInventory"];
 
 /**
+ * 瀏覽器電腦的同步（app 的 lib/browser-vm/tool-host.ts `syncFlush`）：分頁把 VM 的 /workspace 推到雲端工作區、回報還剩幾個沒推。
+ * 不要票：它不改那台 VM 上的任何東西，推上去的也是這個人自己的工作區（同步引擎平常每幾秒就做一次）。只有瀏覽器電腦有這個 op，
+ * 其他 daemon 回 unknown_op。app 在換到雲端之前呼叫（lib/browser-vm/server/placement-server.ts 的 requestTabFlush）。
+ */
+const SYNC_OPS = ["syncFlush"];
+
+/**
  * POST /v1/relay/machines/:machineId/invoke — one ad-hoc operation without a
  * sandbox. Used by the pairing wizard's folder browser and by the file panel /
  * upload path once a machine is the active workspace.
@@ -358,7 +365,7 @@ export async function handleRelayInvoke(req, res, ctx = {}) {
     }, ctx.requestId);
   }
 
-  if (!READ_OPS.includes(op) && !UPDATE_OPS.includes(op) && !MCP_OPS.includes(op) && !DEVICE_OPS.includes(op) && !AGENT_READ_OPS.includes(op) && !STAGING_OPS.includes(op)) {
+  if (!READ_OPS.includes(op) && !UPDATE_OPS.includes(op) && !MCP_OPS.includes(op) && !DEVICE_OPS.includes(op) && !AGENT_READ_OPS.includes(op) && !STAGING_OPS.includes(op) && !SYNC_OPS.includes(op)) {
     if (!APPROVED_WRITE_OPS.includes(op)) {
       throw new SandboxError("bad_request", `ad-hoc invoke does not allow "${op}"`, 400);
     }
