@@ -64,6 +64,58 @@ const OUTPUT_GRACE_MAX_MS = Number(process.env.AVA_RELAY_OUTPUT_GRACE_MAX_MS || 
 /** machineId -> connection */
 const connections = new Map();
 
+/**
+ * 連線斷了、但 daemon 那邊**還在跑**的呼叫（2026-11-12 驗收）。
+ *
+ * WHAT WENT WRONG。SSE 串流掉了（換 wifi、90 秒沒讀到、代理重置）或 daemon 重連、
+ * 新連線取代半死的舊連線時，`closeConnection` 以前立刻對每一筆 pending 回
+ * `machine_disconnected, retryable:true`。但 daemon 的指令還在跑（transport.ts 串流結束
+ * 只重連、不取消），跑完把結果 POST 回來時，`resolveInvocation` 只查**現在那條**連線的
+ * pending —— 找不到，丟掉。模型被告知「指令失敗、可以重試」，於是 `git commit && git push`、
+ * migration、部署腳本做了兩次，而逐字稿說第一次失敗了。線上 24 小時內 12 次 stream closed、
+ * 3 次 superseded。
+ *
+ * WHAT THIS DOES。結果會自己找路回來：daemon 的結果走獨立的 HTTP，不走那條斷掉的串流。
+ * 所以會改東西的呼叫在斷線時不結算，移到這台機器的「待領」區等一段時間：
+ *   · 結果在窗內回來（新連線或沒有連線都一樣）→ 照常結算，模型拿到真的結果；
+ *   · 窗過了還沒回來 → `outcome_unknown`、**retryable:false** —— 說清楚「不知道跑了沒」，
+ *     不要說「失敗了、再試一次」。
+ * 讀取類（`SAFE_TO_REPEAT`）照舊立刻回斷線：重讀一次沒有副作用，cube/relay.mjs 會自己重試。
+ *
+ * machineId -> { machineId, pending: Map<invokeId, entry> }
+ */
+const orphans = new Map();
+const ORPHAN_WINDOW_MS = Number(process.env.AVA_RELAY_ORPHAN_MS || 60_000);
+/** 跟 cube/relay.mjs 的 SAFE_TO_REPEAT 同一份意思：重做一次沒有副作用。 */
+const SAFE_TO_REPEAT = new Set(["readFile", "readFileBytes", "statFile", "listFiles"]);
+
+function orphanHolder(machineId) {
+  let holder = orphans.get(machineId);
+  if (!holder) {
+    holder = { machineId, id: "orphans", orphans: true, pending: new Map() };
+    orphans.set(machineId, holder);
+  }
+  return holder;
+}
+
+function armOrphanTimer(holder, invokeId, entry) {
+  if (entry.timer) clearTimeout(entry.timer);
+  const wait = Math.max(1, Math.min(ORPHAN_WINDOW_MS, entry.timeoutMs || ORPHAN_WINDOW_MS));
+  entry.timer = setTimeout(() => {
+    holder.pending.delete(invokeId);
+    if (holder.pending.size === 0 && orphans.get(holder.machineId) === holder) orphans.delete(holder.machineId);
+    log("warn", "relay.orphan_outcome_unknown", { machineId: holder.machineId.slice(0, 8), op: entry.op, reason: entry.orphanReason });
+    entry.resolve({
+      ok: false,
+      output: structuredError(
+        "outcome_unknown",
+        `The connection to the machine dropped while "${entry.op}" was running (${entry.orphanReason}), and its result never came back. It may or may not have run to completion on the machine. Do NOT run it again automatically — check its effects first (for example git status / git log, or read the files it would have changed).`,
+        { retryable: false },
+      ),
+    });
+  }, wait);
+}
+
 /** Model-facing structured error (same shape the old desktop relay used). */
 export function structuredError(code, message, { retryable = false } = {}) {
   return {
@@ -246,9 +298,17 @@ export function invoke({ machineId, op, args, approval = null, timeoutMs = DEFAU
  * to another machine are ignored (late, duplicate, or misrouted).
  */
 export function resolveInvocation({ machineId, id, ok, output, partial = false }) {
-  const conn = connections.get(String(machineId || "").trim());
+  const mid = String(machineId || "").trim();
+  const live = connections.get(mid) ?? null;
+  // 現在那條連線上沒有 → 看看是不是斷線前送出去、結果才回來的那些（見 `orphans`）。
+  let conn = live;
+  let entry = live?.pending.get(id);
+  if (!entry) {
+    const held = orphans.get(mid);
+    const hit = held?.pending.get(id);
+    if (hit) { conn = held; entry = hit; }
+  }
   if (!conn) return false;
-  const entry = conn.pending.get(id);
   if (!entry) {
     // **掉了一段輸出。** 這條路以前是靜靜地 return false，而那正是那個 bug 能活
     // 這麼久的原因：沒有任何一端會說出「我剛剛丟掉了使用者指令的輸出」。
@@ -262,7 +322,7 @@ export function resolveInvocation({ machineId, id, ok, output, partial = false }
     }
     return false;
   }
-  conn.lastSeenAt = Date.now();
+  if (live) live.lastSeenAt = Date.now();
   if (partial) {
     // 結算中又來了輸出 —— 這就是寬限窗在等的東西。照原順序送出去，然後重新計時
     // （總長有上限，見 OUTPUT_GRACE_MAX_MS）。
@@ -272,7 +332,9 @@ export function resolveInvocation({ machineId, id, ok, output, partial = false }
       armGrace(conn, id, entry);
       return true;
     }
-    armTimer(conn, id, entry);
+    // 待領的那些還在出輸出 ＝ 指令還活著：重新計時，不要在它還在講話的時候宣告「不知道」。
+    if (conn.orphans) armOrphanTimer(conn, id, entry);
+    else armTimer(conn, id, entry);
     deliverPartial(conn, entry, output);
     return true;
   }
@@ -283,14 +345,20 @@ export function resolveInvocation({ machineId, id, ok, output, partial = false }
   // **有輸出串流的呼叫先不結算。** 見 OUTPUT_GRACE_MS 的說明：daemon 的輸出與
   // 結果是兩發獨立的 HTTP，結果超車的時候輸出還在路上。沒有 `onEvent` 的呼叫
   // （檔案操作那些）沒有這個問題，立刻結算，不要無謂地多等。
+  if (conn.orphans) log("info", "relay.orphan_result_recovered", { machineId: conn.machineId.slice(0, 8), op: entry.op });
   if (entry.onEvent && OUTPUT_GRACE_MS > 0) {
     entry.settling = { ok: ok !== false, output, startedAt: Date.now(), rescued: 0 };
     armGrace(conn, id, entry);
     return true;
   }
   conn.pending.delete(id);
+  dropEmptyOrphans(conn);
   entry.resolve({ ok: ok !== false, output });
   return true;
+}
+
+function dropEmptyOrphans(holder) {
+  if (holder?.orphans && holder.pending.size === 0 && orphans.get(holder.machineId) === holder) orphans.delete(holder.machineId);
 }
 
 /** 把一段輸出交給呼叫端。它自己爆掉不該連累這條連線。 */
@@ -317,6 +385,7 @@ function settleNow(conn, invokeId, entry) {
   const settling = entry.settling;
   entry.settling = null;
   conn.pending.delete(invokeId);
+  dropEmptyOrphans(conn);
   // 救回來過就講一聲。這一行是這個修法唯一的證據 —— 沒有它，下一個人只會看到
   // 「輸出有時候會不見」又從頭查一次。
   if (settling?.rescued > 0) {
@@ -330,17 +399,28 @@ function settleNow(conn, invokeId, entry) {
   entry.resolve(settling ? { ok: settling.ok, output: settling.output } : { ok: true, output: {} });
 }
 
-/** Tear down a connection: fail every in-flight invocation, mark closed. */
-export function closeConnection(conn, reason = "closed") {
+/**
+ * Tear down a connection, mark closed. Reads fail at once as `machine_disconnected`;
+ * anything with side effects waits in `orphans` for its real result (see there).
+ * `orphan: false` (revoke, tests) fails everything at once: a revoked daemon cancels its work.
+ */
+export function closeConnection(conn, reason = "closed", { orphan = true } = {}) {
   if (!conn || conn.closed) return;
   conn.closed = true;
-  for (const [, entry] of conn.pending) {
+  for (const [invokeId, entry] of conn.pending) {
     clearTimeout(entry.timer);
     if (entry.graceTimer) clearTimeout(entry.graceTimer);
     // 正在等輸出到齊的那些，**結果已經在手上了** —— 連線斷掉不該把它改寫成
     // 「機器斷線了」。那會把一條跑完的指令說成失敗，而使用者的檔案已經改了。
     if (entry.settling) {
       entry.resolve({ ok: entry.settling.ok, output: entry.settling.output });
+      continue;
+    }
+    if (orphan && !SAFE_TO_REPEAT.has(entry.op)) {
+      entry.orphanReason = reason;
+      const holder = orphanHolder(conn.machineId);
+      holder.pending.set(invokeId, entry);
+      armOrphanTimer(holder, invokeId, entry);
       continue;
     }
     entry.resolve({
@@ -362,12 +442,17 @@ export function revokeMachine(machineId, reason = "revoked") {
   } catch {
     /* the close below is what matters */
   }
-  closeConnection(conn, reason);
+  closeConnection(conn, reason, { orphan: false });
   return true;
 }
 
 /** Test/diagnostic helper: drop all connections. */
 export function _resetForTest() {
-  for (const conn of connections.values()) closeConnection(conn, "reset");
+  for (const conn of connections.values()) closeConnection(conn, "reset", { orphan: false });
   connections.clear();
+  for (const holder of orphans.values()) {
+    for (const entry of holder.pending.values()) clearTimeout(entry.timer);
+    holder.pending.clear();
+  }
+  orphans.clear();
 }

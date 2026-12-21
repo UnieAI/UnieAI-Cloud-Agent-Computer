@@ -89,6 +89,17 @@ test("租戶列舉：沒有 SANDBOX_ISOLATED_TENANTS、全部在共用 bucket �
   await assert.rejects(bad(), /s3 down/);
 });
 
+test("租戶列舉：專案的空間（隔離 bucket ws-project-<id> 與舊 bucket 的 projects/<id>）都列得出來", async () => {
+  const lister = createTenantLister({
+    env: { SANDBOX_ISOLATED_TENANTS: "all", S3_BUCKET: "shared" },
+    listIsolatedBuckets: async () => ["ws-project-p1"],
+    listCommonPrefixes: async ({ at }) => (at.key === "projects/" ? ["projects/p1/", "projects/p2/"] : []),
+  });
+  const got = await lister();
+  assert.deepEqual(got.map((t) => t.prefix).sort(), ["/buckets/shared/projects/p2/workspace/", "/buckets/ws-project-p1/workspace/"]);
+  assert.deepEqual(got.map((t) => t.owner).sort(), ["project:p1", "project:p2"]);
+});
+
 test("租戶列舉：SANDBOX_ISOLATED_TENANTS=all 時，每個 ws-<kind>-<id> bucket 都是隔離租戶，舊 bucket 裡同名的那份不再列", async () => {
   const lister = createTenantLister({
     env: { SANDBOX_ISOLATED_TENANTS: "all", S3_BUCKET: "shared" },

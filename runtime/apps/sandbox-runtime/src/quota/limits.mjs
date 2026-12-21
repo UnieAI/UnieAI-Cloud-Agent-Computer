@@ -21,14 +21,14 @@ function parseBytes(raw) {
   return Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
-/** 這個 owner 是個人（user）還是共用（group／org）。裸的值是舊版個人 userId。 */
+/** 這個 owner 是個人（user）還是共用（group／org／project）。裸的值是舊版個人 userId。 */
 export function isPersonalOwner(owner) {
   const s = String(owner ?? "");
-  return !(s.startsWith("group:") || s.startsWith("org:"));
+  return !(s.startsWith("group:") || s.startsWith("org:") || s.startsWith("project:"));
 }
 
-/** 覆寫表的鍵：`user:<id>`／`group:<id>`／`org:<id>`；裸的 userId 視同 `user:<id>`。不合格式回 null（不收）。 */
-const OWNER_KEY_RE = /^(?:user|group|org):[A-Za-z0-9_-]{1,128}$/;
+/** 覆寫表的鍵：`user:<id>`／`group:<id>`／`org:<id>`／`project:<id>`；裸的 userId 視同 `user:<id>`。不合格式回 null（不收）。 */
+const OWNER_KEY_RE = /^(?:user|group|org|project):[A-Za-z0-9_-]{1,128}$/;
 export function canonicalOwner(owner) {
   const s = String(owner ?? "").trim();
   if (!s) return null;

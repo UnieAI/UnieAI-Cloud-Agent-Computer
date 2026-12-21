@@ -204,6 +204,9 @@ async function createTerminal({ sandboxId, backend, spec = {}, attachDeadlineMs 
     authReplay,
     live: true, exitCode: null,
     cols, rows,
+    // 給「這台電腦上開著哪些」的清單（GET /v1/machines/:machineId/terminals）。
+    cwd: typeof spec.cwd === "string" && spec.cwd ? spec.cwd : null,
+    createdAt: Date.now(),
     attachedEver: false, attachTimer: null,
   };
   terminals.set(terminalId, record);
@@ -352,6 +355,12 @@ export function listTerminals(sandboxId) {
     .map((r) => ({
       terminal_id: r.terminalId, live: r.live, exit_code: r.exitCode, cols: r.cols, rows: r.rows,
       ...(r.slot ? { slot: r.slot } : {}),
+      ...(r.cwd ? { cwd: r.cwd } : {}),
+      ...(r.createdAt ? { created_at: r.createdAt } : {}),
+      // 開在使用者電腦上的那一種：daemon 認得的是這個 invoke id（terminalStatus 的對照鍵）。
+      ...(typeof r.handle?.execId === "string" ? { handle_id: r.handle.execId } : {}),
+      // 幾條串流接著它（直接開在電腦上的是瀏覽器；對話裡開的是引擎）。
+      subscribers: r.subscribers.size,
     }));
 }
 

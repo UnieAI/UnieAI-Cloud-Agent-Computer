@@ -205,3 +205,70 @@ test("session 結束時從 running 移除 —— 不然取消表會被死掉的 
   assert.equal(info.code, 0);
   stop();
 });
+
+test("agentScope / agentScopePeer：同使用者＋機器＋資料夾才算同範圍；不認得的回 null", async () => {
+  const h = harness();
+  const backend = createRelayClient({ invoke: h.invoke, online: h.registry.online, supportsOp: h.registry.supportsOp, daemonVersion: h.registry.daemonVersion });
+  const a = await backend.createSandbox({ userId: "u1", sessionId: "s1", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const b = await backend.createSandbox({ userId: "u1", sessionId: "s2", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const other = await backend.createSandbox({ userId: "u2", sessionId: "s3", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const scope = backend.agentScope(a.sandboxId);
+  assert.equal(backend.agentScope(b.sandboxId), scope);
+  assert.notEqual(backend.agentScope(other.sandboxId), scope);
+  assert.equal(backend.agentScope("nope"), null);
+  assert.equal(backend.agentScopePeer(scope, a.sandboxId), b.sandboxId);
+  assert.equal(backend.agentScopePeer(backend.agentScope(other.sandboxId), other.sandboxId), null);
+  assert.equal(backend.agentScopePeer(null, a.sandboxId), null);
+});
+
+test("destroySandbox：shared 的代理有 peer 就移交，不送 agentSessionClose；peer 也拆了才關", async () => {
+  const stop = keepAlive();
+  const h = harness();
+  const backend = createRelayClient({ invoke: h.invoke, online: h.registry.online, supportsOp: h.registry.supportsOp, daemonVersion: h.registry.daemonVersion });
+  const a = await backend.createSandbox({ userId: "u1", sessionId: "s1", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const b = await backend.createSandbox({ userId: "u1", sessionId: "s2", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const handle = await backend.openAgentSession(a.sandboxId, { cwd: "/tmp/granted", shared: true });
+  await backend.destroySandbox(a.sandboxId);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.calls.filter((c) => c.op === "agentSessionClose").length, 0, "還有 peer，不能關");
+  await backend.destroySandbox(b.sandboxId);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.calls.filter((c) => c.op === "agentSessionClose").length, 1, "沒人接手了才關");
+  const ended = new Promise((r) => handle.on("exit", r));
+  h.finishSession({ ok: true, output: { exitCode: 0 } });
+  await ended;
+  stop();
+});
+
+test("destroySandbox：沒說 shared 的照舊取消，即使有同範圍 peer", async () => {
+  const stop = keepAlive();
+  const h = harness();
+  const backend = createRelayClient({ invoke: h.invoke, online: h.registry.online, supportsOp: h.registry.supportsOp, daemonVersion: h.registry.daemonVersion });
+  const a = await backend.createSandbox({ userId: "u1", sessionId: "s1", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  await backend.createSandbox({ userId: "u1", sessionId: "s2", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const handle = await backend.openAgentSession(a.sandboxId, { cwd: "/tmp/granted" });
+  await backend.destroySandbox(a.sandboxId);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.calls.filter((c) => c.op === "agentSessionClose").length, 1);
+  const ended = new Promise((r) => handle.on("exit", r));
+  h.finishSession({ ok: true, output: { exitCode: 0 } });
+  await ended;
+  stop();
+});
+
+test("移交後結束：從現在拿著它的 sandbox 的 running 刪掉（之後拆 peer 不會再送 close）", async () => {
+  const stop = keepAlive();
+  const h = harness();
+  const backend = createRelayClient({ invoke: h.invoke, online: h.registry.online, supportsOp: h.registry.supportsOp, daemonVersion: h.registry.daemonVersion });
+  const a = await backend.createSandbox({ userId: "u1", sessionId: "s1", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const b = await backend.createSandbox({ userId: "u1", sessionId: "s2", machine: { id: "m1", kind: "local", root: "/tmp/granted" } });
+  const handle = await backend.openAgentSession(a.sandboxId, { cwd: "/tmp/granted", shared: true });
+  await backend.destroySandbox(a.sandboxId);
+  const ended = new Promise((r) => handle.on("exit", r));
+  h.finishSession({ ok: true, output: { exitCode: 0 } });
+  await ended;
+  await backend.destroySandbox(b.sandboxId);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.calls.filter((c) => c.op === "agentSessionClose").length, 0);
+  stop();
+});

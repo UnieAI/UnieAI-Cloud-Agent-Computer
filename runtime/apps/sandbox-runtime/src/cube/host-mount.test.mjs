@@ -19,21 +19,30 @@ import {
 } from "./host-mount.mjs";
 import { SandboxError } from "../shared/error.mjs";
 
-// ---- mode resolution: the default is TODAY'S behaviour ----
+// ---- mode resolution: the default is host-premounted (ISS-0432 B2-7) ----
+// ava.ko and agent.unieai.com both run host-premounted; the code default now says so. A customer bundle that has
+// not run the root step pins `in-guest` explicitly in its compose (deploy/customer-release/compose.template.yml).
 
-test("resolveWorkspaceMountMode: defaults to in-guest when the env is unset", () => {
-  assert.equal(resolveWorkspaceMountMode({}), "in-guest");
+test("resolveWorkspaceMountMode: defaults to host-premounted when the env is unset or blank", () => {
+  assert.equal(resolveWorkspaceMountMode({}), "host-premounted");
+  assert.equal(resolveWorkspaceMountMode({ SANDBOX_WORKSPACE_MOUNT: "" }), "host-premounted");
+  assert.equal(resolveWorkspaceMountMode({ SANDBOX_WORKSPACE_MOUNT: "  " }), "host-premounted");
+});
+
+test("resolveWorkspaceMountMode: in-guest is still reachable, but only by saying so", () => {
+  assert.equal(resolveWorkspaceMountMode({ SANDBOX_WORKSPACE_MOUNT: "in-guest" }), "in-guest");
+  assert.equal(resolveWorkspaceMountMode({ SANDBOX_WORKSPACE_MOUNT: "IN-GUEST" }), "in-guest");
 });
 
 test("resolveWorkspaceMountMode: SANDBOX_WORKSPACE_MOUNT=host opts in", () => {
   assert.equal(resolveWorkspaceMountMode({ SANDBOX_WORKSPACE_MOUNT: "host" }), "host");
 });
 
-test("resolveWorkspaceMountMode: an unrecognised value falls back to in-guest, not host", () => {
+test("resolveWorkspaceMountMode: an unrecognised value falls back to in-guest, not to a host mode", () => {
   // Fail SAFE toward the path that is known to work. A typo in a deploy env
-  // must not silently switch a live data path onto the new mechanism.
+  // must not silently select a mount mechanism (the filer-exposure guard
+  // still refuses a guest that can reach the filer).
   assert.equal(resolveWorkspaceMountMode({ SANDBOX_WORKSPACE_MOUNT: "hsot" }), "in-guest");
-  assert.equal(resolveWorkspaceMountMode({ SANDBOX_WORKSPACE_MOUNT: "" }), "in-guest");
 });
 
 // ---- path composition ----
@@ -546,6 +555,68 @@ test("a tenant bucket that does not exist is refused as MISSING, not as a dead m
   assert.equal(w.docker.length, 0, "nothing is created for a bucket that is not there");
 });
 
+// 2026-11-12: the filer container was recreated with a new IP; the FUSE server
+// kept dialing the old one and answered EIO for the bucket, so EVERY cloud
+// sandbox (and with it the cloud browser) was refused for 3.7 h.
+const eioErr = (p) => Object.assign(new Error(`EIO: ${p}`), { code: "EIO" });
+
+test("a one-off EIO on the tree is retried — a filer blip does not refuse the sandbox", async () => {
+  const w = tenantWorld({ root: dirStat(0, 2468, 0o770) });
+  let failures = 1;
+  const waits = [];
+  const m = createPreMountedHostMountManager({
+    ...w.deps,
+    statPath: async (p) => {
+      if (p === T_ROOT && failures > 0) { failures -= 1; throw eioErr(p); }
+      return w.deps.statPath(p);
+    },
+    sleep: async (ms) => { waits.push(ms); },
+  });
+  const hold = await m.acquire({ bucket: "ws-user-u1", subpath: "workspace" });
+  assert.equal(hold.mountPath, `${T_ROOT}/workspace`);
+  assert.deepEqual(waits, [250], "one short wait, then the second look succeeds");
+});
+
+test("an EIO that persists is refused as dead, names the filer, and spends exactly the configured retries", async () => {
+  const w = tenantWorld({ root: dirStat(0, 2468, 0o770) });
+  let looks = 0;
+  const waits = [];
+  const m = createPreMountedHostMountManager({
+    ...w.deps,
+    statPath: async (p) => { if (p === T_ROOT) { looks += 1; throw eioErr(p); } return w.deps.statPath(p); },
+    statRetryDelaysMs: [10, 20],
+    sleep: async (ms) => { waits.push(ms); },
+  });
+  await assert.rejects(
+    () => m.acquire({ bucket: "ws-user-u1", subpath: "workspace" }),
+    (err) => {
+      assert.equal(err.code, "workspace_tree_mount_dead");
+      assert.equal(err.status, 503);
+      assert.match(err.message, /cannot reach the filer/);
+      assert.match(err.message, /after 3 tries/);
+      return true;
+    },
+  );
+  assert.equal(looks, 3);
+  assert.deepEqual(waits, [10, 20]);
+  assert.equal(w.docker.length, 0, "nothing is created while the tree cannot be examined");
+});
+
+test("EACCES on the tree is an answer, not a blip — refused at once without retrying", async () => {
+  const w = tenantWorld({ root: dirStat(0, 2468, 0o770) });
+  const waits = [];
+  const m = createPreMountedHostMountManager({
+    ...w.deps,
+    statPath: async (p) => { if (p === T_ROOT) throw eaccesErr(p); return w.deps.statPath(p); },
+    sleep: async (ms) => { waits.push(ms); },
+  });
+  await assert.rejects(
+    () => m.acquire({ bucket: "ws-user-u1", subpath: "workspace" }),
+    (err) => err.code === "workspace_tree_mount_dead" && !/cannot reach the filer/.test(err.message),
+  );
+  assert.deepEqual(waits, []);
+});
+
 test("a dead mount is still refused as dead, and nothing inside it is examined", async () => {
   const w = tenantWorld();
   const m = createPreMountedHostMountManager({ ...w.deps, isMountLive: async () => false });
@@ -760,4 +831,90 @@ test("a workspace this process CAN see and that needs fixing is fixed every time
   clock += 1000;
   await m.acquire({ bucket: "ws-user-u1", subpath: "workspace" });
   assert.equal(docker.filter((a) => bindOf(a) === `${T_ROOT}/workspace:/w`).length, 2);
+});
+
+// 2026-10-29: `projects/` is a NEW tenant parent. Docker would create it
+// `root:root 0755` on the first bind, and the isolation check reads an open
+// parent as an open tree — refusing every cloud allocation on the host.
+function projectsWorld({ parent = null, fenceWorks = true } = {}) {
+  const P = "/mnt/ava/cm-agent-artifacts/projects";
+  const state = { parent };
+  const docker = [];
+  const deps = {
+    config: ROOT_CFG,
+    probeMounts: async () => new Set(["/mnt/ava"]),
+    isMountLive: async (p) => p === "/mnt/ava",
+    statPath: async (p) => {
+      if (p === "/mnt/ava/cm-agent-artifacts") return dirStat(0, 0, 0o777);
+      if (p === P) { if (!state.parent) throw enoentErr(p); return state.parent; }
+      throw eaccesErr(p);
+    },
+    // 跟正式站一樣：這個行程在工作區群組裡，走得進 root:ava-ws 0770 的上層資料夾（users/ 也是這樣）。
+    // 先前這裡寫成「鎖好就走不進去」，正好把 2026-10-29 那個 bug（每個專案沙箱都被拒）藏起來。
+    canTraverse: async () => true,
+    runDocker: async (args) => {
+      docker.push(args);
+      if (bindOf(args) === `${P}:/b`) {
+        if (!fenceWorks) throw new Error("docker: boom");
+        if (fenceWorks === "noop") { state.parent = state.parent ?? dirStat(0, 0, 0o755); return; }
+        state.parent = dirStat(0, 2468, 0o770);
+      }
+    },
+    image: "sandbox:test",
+  };
+  return { P, state, docker, deps };
+}
+
+test("the first project workspace FENCES a missing projects/ parent before the workspace is made", async () => {
+  const w = projectsWorld();
+  const m = createPreMountedHostMountManager(w.deps);
+  await m.acquire({ bucket: "cm-agent-artifacts", subpath: "projects/p1/workspace" });
+  const fenceAt = w.docker.findIndex((a) => bindOf(a) === `${w.P}:/b`);
+  const fixupAt = w.docker.findIndex((a) => bindOf(a) === `${w.P}/p1/workspace:/w`);
+  assert.ok(fenceAt >= 0, `projects/ was not fenced: ${JSON.stringify(w.docker)}`);
+  assert.ok(fixupAt > fenceAt, "the parent must be fenced before docker creates anything under it");
+  assert.match(w.docker[fenceAt].at(-1), /chown 0:\d+ \/b && chmod 0770 \/b/);
+});
+
+test("an already-fenced projects/ costs no container, and is not asked again", async () => {
+  const w = projectsWorld({ parent: dirStat(0, 2468, 0o770) });
+  const m = createPreMountedHostMountManager(w.deps);
+  await m.acquire({ bucket: "cm-agent-artifacts", subpath: "projects/p1/workspace" });
+  await m.acquire({ bucket: "cm-agent-artifacts", subpath: "projects/p2/workspace" });
+  assert.equal(w.docker.some((a) => bindOf(a) === `${w.P}:/b`), false);
+});
+
+test("a projects/ fence that fails or does not take REFUSES the allocation — no workspace under an open parent", async () => {
+  for (const fenceWorks of [false, "noop"]) {
+    const w = projectsWorld({ fenceWorks });
+    const m = createPreMountedHostMountManager(w.deps);
+    await assert.rejects(
+      () => m.acquire({ bucket: "cm-agent-artifacts", subpath: "projects/p1/workspace" }),
+      (err) => err.code === "workspace_parent_unfenced" && err.status === 503,
+    );
+    assert.equal(w.docker.some((a) => bindOf(a) === `${w.P}/p1/workspace:/w`), false, `fenceWorks=${fenceWorks}`);
+  }
+});
+
+test("正式站那個情況：projects/ 是 root:ava-ws 0770、這個行程走得進去 —— 照樣開得出沙箱，不跑 fence", async () => {
+  const w = projectsWorld({ parent: dirStat(0, 2468, 0o770) });
+  const m = createPreMountedHostMountManager(w.deps);
+  await m.acquire({ bucket: "cm-agent-artifacts", subpath: "projects/p1/workspace" });
+  assert.equal(w.docker.some((a) => bindOf(a) === `${w.P}:/b`), false, "已經鎖好的上層不該再跑 fence");
+});
+
+test("projects/ 對 other 開著（0771）→ 先 fence 成 0770 再開，群組保留工作區群組", async () => {
+  const w = projectsWorld({ parent: dirStat(0, 2468, 0o771) });
+  const m = createPreMountedHostMountManager(w.deps);
+  await m.acquire({ bucket: "cm-agent-artifacts", subpath: "projects/p1/workspace" });
+  const fence = w.docker.find((a) => bindOf(a) === `${w.P}:/b`);
+  assert.ok(fence, "0771 的上層沒有被 fence");
+  assert.doesNotMatch(fence.at(-1), /chown 0:0 /, "不能把群組改成 root —— 這個行程就走不進去了");
+});
+
+test("personal and group workspaces never touch projects/", async () => {
+  const w = projectsWorld();
+  const m = createPreMountedHostMountManager(w.deps);
+  await m.acquire({ bucket: "cm-agent-artifacts", subpath: "groups/g1/workspace" }).catch(() => {});
+  assert.equal(w.docker.some((a) => bindOf(a) === `${w.P}:/b`), false);
 });

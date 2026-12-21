@@ -384,3 +384,16 @@ test("without a probe detail, the reason is exactly as before — no stray place
   assert.ok(!v.reason.includes("()"), "no empty parenthetical when there is nothing to add");
   assert.ok(!v.reason.includes("null"), "no literal 'null' leaking into a user-facing message");
 });
+
+// 2026-11-12 驗收：probe 跑了但被打斷（OOM 137、被 signal 殺、125 沒有 stderr）是一時的，要帶 detail，
+// manager 的 probeCouldNotRun 才不會把它當成答案記 15 分鐘、也不會拿它蓋掉確定的答案。
+test("a probe cut short (OOM kill, signal, bare 125) is inconclusive and says so — only the exit code, never stderr", async () => {
+  for (const result of [{ code: 137, stderr: "" }, { code: null, stderr: "" }, { code: 125, stderr: "" }, { code: 2, stderr: "image secret" }]) {
+    const { reachable, detail } = await probeFilerFromSandboxNetworkDetailed(ARGS, async () => result);
+    assert.equal(reachable, null);
+    assert.ok(detail, `code ${result.code} must carry a detail so it is not cached as an answer`);
+    assert.ok(!detail.includes("image secret"), "the image's stderr is never shown");
+  }
+  const noTool = await probeFilerFromSandboxNetworkDetailed(ARGS, async () => ({ code: 127, stderr: "" }));
+  assert.equal(noTool.detail, null, "127 is a fixed property of the image, still remembered");
+});

@@ -17,6 +17,10 @@ import { promisify } from "node:util";
 
 import { buildDockerRunArgs, createDockerClient } from "./docker.mjs";
 
+// 這支測的是 in-guest 掛載路徑（entrypoint 自己 weed-mount、容器要帶 FUSE 旗標）。程式碼預設已改成
+// host-premounted（ISS-0432 B2-7），所以這裡明講 in-guest，不靠預設值。
+process.env.SANDBOX_WORKSPACE_MOUNT = "in-guest";
+
 const execFileAsync = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../../../../..");

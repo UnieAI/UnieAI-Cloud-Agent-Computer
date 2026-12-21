@@ -35,6 +35,7 @@ test("legacy prefixes are exactly what is on disk today", () => {
   assert.equal(legacyPrefix(`user:${UID}`), `users/${UID}/workspace`);
   assert.equal(legacyPrefix("group:g1"), "groups/g1/workspace");
   assert.equal(legacyPrefix("org:o1"), "orgs/o1/workspace");
+  assert.equal(legacyPrefix("project:p1"), "projects/p1/workspace");
 });
 
 test("an unrecognised kind falls back to the personal path, as it always did", () => {
@@ -172,6 +173,7 @@ test("the legacy tenant root is the parent of workspace, per kind", () => {
   assert.equal(legacyTenantRoot(`user:${UID}`), `users/${UID}`);
   assert.equal(legacyTenantRoot("group:g1"), "groups/g1");
   assert.equal(legacyTenantRoot("org:o1"), "orgs/o1");
+  assert.equal(legacyTenantRoot("project:p1"), "projects/p1");
   // The invariant that keeps the two in step: the workspace prefix is always
   // the root plus `/workspace`. If someone changes one, this fails.
   for (const owner of [UID, "group:g1", "org:o1"]) {

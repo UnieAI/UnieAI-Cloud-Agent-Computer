@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { SANDBOX_INSTANCE_LABEL, buildDockerRunArgs, reapOrphanContainers, resolveSandboxInstance } from "./docker.mjs";
+import { SANDBOX_INSTANCE_LABEL, buildDockerRunArgs, reapOrphanContainers, resolveSandboxInstance, selectOwnSandboxes } from "./docker.mjs";
 import { SandboxError } from "../shared/error.mjs";
 
 /** A fake dockerd: `ps` ANDs its label filters, `rm` removes. */
@@ -62,4 +62,13 @@ test("an instance name that is not a valid label value is a config error", () =>
     assert.throws(() => resolveSandboxInstance({ SANDBOX_INSTANCE: bad }), (e) => e instanceof SandboxError && e.code === "config_error", bad);
   }
   assert.equal(resolveSandboxInstance({ SANDBOX_INSTANCE: "cac-smoke-123" }), "cac-smoke-123");
+});
+
+// Synced from copilot-v2 2026-11-29: its adoption scan takes rows with an EMPTY
+// instance label as its own (containers from before the label). In CAC that
+// row is copilot-v2's sandbox on the shared dockerd, so it is never ours.
+test("adoption's row filter takes only this instance, never an unlabeled or foreign row", () => {
+  const ps = ["aaa\tcac", "bbb\t", "ccc\tcopilot-v2", "ddd\tcac-other", "eee\tcac"].join("\n");
+  assert.deepEqual(selectOwnSandboxes(ps, "cac"), ["aaa", "eee"], "precondition: our own rows ARE selected");
+  assert.deepEqual(selectOwnSandboxes(ps, ""), [], "no instance, nothing is ours");
 });

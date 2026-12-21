@@ -39,6 +39,11 @@ services:
       # Labels this deployment's sandboxes; boot and shutdown remove only these,
       # never another deployment's on the same dockerd.
       SANDBOX_INSTANCE: ${CAC_PROJECT:-cac}
+      # copilot-v2 adopts running sandboxes across a restart (default on). The
+      # bundle keeps its contract instead: `compose down` removes this
+      # instance's sandboxes and unmounts (server.mjs shutdown), so adoption
+      # is off here. Turn it on only with a restart policy that never `down`s.
+      SANDBOX_ADOPT_ON_BOOT: ${CAC_ADOPT_ON_BOOT:-off}
       CAC_SANDBOX_SUBNET: ${CAC_SANDBOX_SUBNET:-10.89.1.0/24}
     # The sandbox network is created here, not declared below: compose does not
     # create a network no service joins (measured), and nothing may join this

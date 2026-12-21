@@ -19,14 +19,16 @@
 import { config } from "../config.mjs";
 import { log } from "../shared/log.mjs";
 
-const SKILL_PREFIX = ".opencode/skills/";
+// 兩種拼法都認（2026-10-26 寫入改成 `.unieai/agent`；舊的 `.opencode` 仍會從舊工作階段、舊提示詞進來）。
+const SKILL_PREFIXES = [".unieai/agent/skills/", ".opencode/skills/"];
 
 /** Map a workspace-relative path to its skill FOLDER NAME, or null if not a
  *  skill file. `.opencode/skills/my-skill/SKILL.md` → `my-skill`. */
 export function skillNameOf(relPath) {
   if (!relPath || typeof relPath !== "string") return null;
-  if (!relPath.startsWith(SKILL_PREFIX)) return null;
-  const rest = relPath.slice(SKILL_PREFIX.length).replace(/^\/+/, "");
+  const prefix = SKILL_PREFIXES.find((x) => relPath.startsWith(x));
+  if (!prefix) return null;
+  const rest = relPath.slice(prefix.length).replace(/^\/+/, "");
   const name = rest.split("/")[0];
   return name || null;
 }
@@ -43,7 +45,7 @@ export function notifySkillChange(userId, skillName, owner) {
     if (!url) return;
 
     const payload = { userId, skillName };
-    if (typeof owner === "string" && (owner.startsWith("group:") || owner.startsWith("org:"))) {
+    if (typeof owner === "string" && (owner.startsWith("group:") || owner.startsWith("org:") || owner.startsWith("project:"))) {
       payload.owner = owner;
     }
     const headers = { "content-type": "application/json" };

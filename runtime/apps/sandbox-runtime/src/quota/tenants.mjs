@@ -15,7 +15,7 @@ import { listCommonPrefixes as realListCommonPrefixes } from "../../../../packag
 import { systemLocation } from "../../../../packages/storage-engine/src/location.mjs";
 import { isolatedOwners, parseOwner, tenantBucketName } from "../workspace/tenant-store.mjs";
 
-const LEGACY_KINDS = [["users", "user"], ["groups", "group"], ["orgs", "org"]];
+const LEGACY_KINDS = [["users", "user"], ["groups", "group"], ["orgs", "org"], ["projects", "project"]];
 
 export function createTenantLister({ env = process.env, listCommonPrefixes = realListCommonPrefixes, listIsolatedBuckets = async () => [] } = {}) {
   return async function listTenants() {
@@ -33,7 +33,7 @@ export function createTenantLister({ env = process.env, listCommonPrefixes = rea
     // `all`：每個 ws-<kind>-<id> bucket 都是一個隔離租戶（bucket 名稱是小寫的；id 是 uuid，本來就小寫）。
     if (all) {
       for (const name of await listIsolatedBuckets()) {
-        const m = /^ws-(user|org|group)-(.+)$/.exec(String(name));
+        const m = /^ws-(user|org|group|project)-(.+)$/.exec(String(name));
         if (!m) continue;
         isolatedSeen.add(`${m[1]}:${m[2]}`);
         out.push({ owner: `${m[1]}:${m[2]}`, prefix: `/buckets/${name}/workspace/` });

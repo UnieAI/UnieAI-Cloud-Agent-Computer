@@ -24,6 +24,60 @@ function envBool(name, fallback) {
   return /^(1|true|yes|on)$/i.test(String(raw));
 }
 
+/**
+ * An explicit on|off switch (team rule: no magic values — a setting is a
+ * switch with named states, not "0 means disabled"). Unset/empty → the
+ * default. Anything other than on/off is NOT silently read as one of them:
+ * `{ value: fallback, error }` comes back and the boot path refuses to start
+ * (server.mjs assertSwitchesValid), because a typo in a safety switch must not
+ * quietly pick a behaviour.
+ */
+export function parseSwitch(env, name, fallback) {
+  const raw = env?.[name];
+  if (raw === undefined || raw === null || String(raw).trim() === "") return { value: fallback, source: "default", error: null };
+  const v = String(raw).trim().toLowerCase();
+  if (v === "on") return { value: true, source: name, error: null };
+  if (v === "off") return { value: false, source: name, error: null };
+  return { value: fallback, source: "default", error: `${name}=${JSON.stringify(String(raw))} must be "on" or "off"` };
+}
+
+/** Upper bound for SANDBOX_ADOPT_POLICY_GRACE_MINUTES: one day. */
+export const ADOPT_POLICY_GRACE_MAX_MINUTES = 1440;
+
+/**
+ * A whole number of minutes in [min, max]. Unset/empty → the default. Anything
+ * else (not a whole number, or out of range) is not silently replaced: it comes
+ * back with `error` set and server.mjs assertSwitchesValid refuses to boot, the
+ * same way the on|off switches next to it do.
+ */
+export function parseMinutes(env, name, fallback, { min = 1, max = ADOPT_POLICY_GRACE_MAX_MINUTES } = {}) {
+  const raw = env?.[name];
+  if (raw === undefined || raw === null || String(raw).trim() === "") return { value: fallback, error: null };
+  const s = String(raw).trim();
+  const n = /^\d+$/.test(s) ? Number(s) : NaN;
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    return { value: fallback, error: `${name}=${JSON.stringify(String(raw))} must be a whole number of minutes from ${min} to ${max}` };
+  }
+  return { value: n, error: null };
+}
+
+/**
+ * SANDBOX_ADOPT_ON_BOOT=on|off (default on): on boot, adopt the previous
+ * process's live sandbox containers back into the pool instead of reaping
+ * them. The older SANDBOX_ADOPT_ON_START (boolean) is still honoured when the
+ * new switch is unset, so a deployment that already turned adoption off stays
+ * off; when both are set the new switch wins.
+ */
+export function resolveAdoptOnBoot(env = process.env) {
+  const sw = parseSwitch(env, "SANDBOX_ADOPT_ON_BOOT", true);
+  if (sw.error || sw.source !== "default") return sw;
+  const legacy = env?.SANDBOX_ADOPT_ON_START;
+  if (legacy !== undefined && legacy !== "") {
+    return { value: /^(1|true|yes|on)$/i.test(String(legacy)), source: "SANDBOX_ADOPT_ON_START", error: null };
+  }
+  return sw;
+}
+
 
 // 只接受字母、數字、底線、減號、點。
 //
@@ -120,8 +174,38 @@ export const config = {
     // 撞到「沙盒容量暫時滿了」，而那句話是假的 —— 主機根本是空的。
     // （同一個理由在 manager.mjs 的租戶配額那一段已經寫過，這是同一條線。）
     totalMax: envInt("SANDBOX_POOL_TOTAL_MAX", 200),
+    // 重啟時把還在跑的沙盒容器「認領」回池子，而不是全部 rm -f（2026-10-29 一次部署
+    // 砍掉了跑到一半的影片渲染）。關掉＝完全照舊：開機時回收全部孤兒容器。
+    // 見 cube/docker.mjs 的 planAdoption 與 pool/manager.mjs 的 adoptOrphanSandboxes。
+    // 開關是 SANDBOX_ADOPT_ON_BOOT=on|off（預設 on）；舊的 SANDBOX_ADOPT_ON_START 在新開關沒設時仍然有效。
+    adoptOnStart: resolveAdoptOnBoot().value,
+    // 新開關寫錯（不是 on/off）時的訊息；server.mjs 開機時看到就拒絕啟動，不默默挑一個行為。
+    adoptOnBootError: resolveAdoptOnBoot().error,
+    adoptOnBootSource: resolveAdoptOnBoot().source,
+    // SANDBOX_ADOPT_REQUIRE_CURRENT_IMAGE=on|off（預設 off）：開著時，容器跑的映像 ID 跟現在
+    // SANDBOX_DOCKER_IMAGE 指到的不同就不認領、照舊回收 —— 給「沙盒映像修了安全問題，舊的要全部換掉」那種上線用。
+    // 關著時只比映像**名字**（每次上線都會把 cm-agent-sandbox:weed-mount 重新指到新映像，比 ID 等於每次都全砍）。
+    adoptRequireCurrentImage: parseSwitch(process.env, "SANDBOX_ADOPT_REQUIRE_CURRENT_IMAGE", false).value,
+    adoptRequireCurrentImageError: parseSwitch(process.env, "SANDBOX_ADOPT_REQUIRE_CURRENT_IMAGE", false).error,
+    // 認領時超過上限（主機總數、每人上限）的容器要不要收掉。SANDBOX_ADOPT_ENFORCE_LIMITS=on|off（預設 on）。
+    adoptEnforceLimits: parseSwitch(process.env, "SANDBOX_ADOPT_ENFORCE_LIMITS", true).value,
+    adoptEnforceLimitsError: parseSwitch(process.env, "SANDBOX_ADOPT_ENFORCE_LIMITS", true).error,
+    // 認領進行中時，新的配置最多等這麼久（毫秒），免得同一個 session 先開了一台新的。
+    adoptWaitMs: envInt("SANDBOX_ADOPT_WAIT_MS", 30_000),
+    // 管理後台的閒置分鐘數／絕對壽命只放在記憶體，重啟後要等 app 下一次推過來（開回合時，最多 60 秒一次）。
+    // 在那之前環境變數的值可能比後台嚴，閒置／壽命回收會把剛認領回來的沙盒誤收。
+    // SANDBOX_ADOPT_DEFER_REAP_UNTIL_POLICY=on|off（預設 on）：開著時，認領回來的沙盒在收到政策之前不做閒置／壽命回收，
+    // 最多等 SANDBOX_ADOPT_POLICY_GRACE_MINUTES（預設 30，1–1440）分鐘；過了還沒推來就照環境變數的值回收（app 根本沒人在用）。
+    adoptDeferReapUntilPolicy: parseSwitch(process.env, "SANDBOX_ADOPT_DEFER_REAP_UNTIL_POLICY", true).value,
+    adoptDeferReapUntilPolicyError: parseSwitch(process.env, "SANDBOX_ADOPT_DEFER_REAP_UNTIL_POLICY", true).error,
+    // 1 到 1440 的整數；其他值（abc、0、1e9）開機直接拒絕，不默默換成 30。
+    adoptPolicyGraceMs: parseMinutes(process.env, "SANDBOX_ADOPT_POLICY_GRACE_MINUTES", 30).value * 60_000,
+    adoptPolicyGraceError: parseMinutes(process.env, "SANDBOX_ADOPT_POLICY_GRACE_MINUTES", 30).error,
     // 「依主機資源自動調整」開著（且手動上限關著）時的安全天花板：主機量測失靈也不會無限開。
     adaptiveCeiling: envInt("SANDBOX_POOL_ADAPTIVE_CEILING", 40),
+    // 部署預設就打開「依主機資源放行」（後台推過政策就以後台為準）。SaaS：機器大就多開、吃緊就擋，不靠一個固定的數字。
+    // ⚠ 它要求根磁碟至少 10% 空間（host-admission.mjs）—— 磁碟不夠時打開會擋掉所有新沙盒。
+    adaptiveEnabled: envBool("SANDBOX_POOL_ADAPTIVE", false),
     // 機器綁定登記列的上限。跟 totalMax 是**兩種資源**：這一個保護的是本行程的
     // 記帳表，不是主機容量，所以撞到它的時候該說的是另一句話。設得高是刻意的 ——
     // 正常情況下每一列都對應一台線上的電腦，撞到就代表有東西沒被回收。
@@ -187,6 +271,16 @@ export const config = {
   artifact: {
     maxBytes: artifactMaxBytes,
     urlTtlSec: envInt("SANDBOX_ARTIFACT_URL_TTL_SEC", 604_800)
+  },
+
+  // SANDBOX_HEALTHZ_FAIL_ON_DEAD_TREE=on|off (default off). With the workspace tree
+  // dead (cube/tree-health.mjs), /healthz always says so — `status:"degraded"` and a
+  // `workspace` block with the reason. `on` also answers 503 `ok:false`, so docker
+  // marks the container unhealthy; `off` keeps 200 so deploy gates that wait on
+  // /healthz keep their meaning.
+  healthz: {
+    failOnDeadTree: parseSwitch(process.env, "SANDBOX_HEALTHZ_FAIL_ON_DEAD_TREE", false).value,
+    failOnDeadTreeError: parseSwitch(process.env, "SANDBOX_HEALTHZ_FAIL_ON_DEAD_TREE", false).error,
   },
 
   nativeSnapshot: envBool("SANDBOX_NATIVE_SNAPSHOT", false),

@@ -8,6 +8,8 @@
     "./canonical": "./src/canonical.mjs",
     "./approval": "./src/approval.mjs",
     "./contain": "./src/contain.mjs",
+    "./symlink-escape": "./src/symlink-escape.mjs",
+    "./symlink-walk": "./src/symlink-walk.mjs",
     "./workspace": "./src/workspace.mjs",
     "./shell-policy": "./src/shell-policy.mjs",
     "./click-policy": "./src/click-policy.mjs",

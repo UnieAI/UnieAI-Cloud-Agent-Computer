@@ -18,8 +18,10 @@
 
 const SEG = "[A-Za-z0-9][A-Za-z0-9._-]{0,127}";
 const MANAGED = [
-  new RegExp(`^/buckets/ws-(?:user|org|group)-${SEG}/workspace/$`),
-  new RegExp(`^/buckets/${SEG}/(?:users|groups|orgs)/${SEG}/workspace/$`),
+  // `project` (2026-10-29) is a tenant kind like the others: tenants.mjs lists it, so a pattern without it drops
+  // every project space from planReconcile and a project never goes read-only however far over its limit it is.
+  new RegExp(`^/buckets/ws-(?:user|org|group|project)-${SEG}/workspace/$`),
+  new RegExp(`^/buckets/${SEG}/(?:users|groups|orgs|projects)/${SEG}/workspace/$`),
 ];
 
 /** 這個前綴是不是我們管的（也是送去 shell 之前的白名單：不合就不可能被組進指令）。 */

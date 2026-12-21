@@ -42,6 +42,8 @@ Our canonical userspace rootfs lives at [`docker/cm-agent-sandbox/`](../../../..
 |---|---|---|
 | `createSandbox` | `({ userId, sessionId, image, resourceQuota, ttlSec, networkPolicy }) → { sandboxId, workspaceId, workspaceDir? }` | Allocate a fresh sandbox. `workspaceDir` only present for stub. Sandbox is identified by `sandboxId` for all subsequent calls. |
 | `destroySandbox` | `(sandboxId, { keepWorkspace? }) → void` | Tear down. Kills all long-lived processes inside. Idempotent — no-op if already destroyed. |
+| `restartSandbox` *(optional, docker only)* | `(sandboxId) → { restarted, pidsBefore, pidsAfter }` | Restart every process in place (`docker restart`): same container, id, mounts and limits; files kept. The recovery for a full pids cgroup. Backends without it answer 501. |
+| `pidsUsage` *(optional)* | `(sandboxId) → { current, max } \| null` | Process/thread count read from the host side (works when nothing can start inside). |
 | `pauseSandbox` | `(sandboxId) → void` | Snapshot in-memory state; freeze. Long-lived processes are checkpointed if the backend supports it; otherwise documented as "killed on pause" (stub falls back to no-op). |
 | `resumeSandbox` | `(sandboxId) → void` | Inverse of pause. After resume, long-lived processes that survived pause are re-attachable via the same `processHandle`. If the backend killed them on pause, callers must re-spawn. |
 | `listSandboxes` | `() → Array<{ sandboxId, workspaceId, createdAt }>` | Diagnostic. |
@@ -154,6 +156,7 @@ All backends throw `SandboxError(code, message, status, details?)` where `status
 |---|---|
 | `POST /v1/sandboxes` | `createSandbox` |
 | `DELETE /v1/sandboxes/:id` | `destroySandbox` |
+| `POST /v1/sandboxes/:id/restart` | `restartSandbox` |
 | `POST /v1/sandboxes/:id/exec` | one-shot exec via `runner.mjs` → `execProcess` |
 | `GET /v1/sandboxes/:id/exec/:execId/stream` | SSE-attach to one-shot exec |
 | `DELETE /v1/sandboxes/:id/exec/:execId` | cancel one-shot exec |

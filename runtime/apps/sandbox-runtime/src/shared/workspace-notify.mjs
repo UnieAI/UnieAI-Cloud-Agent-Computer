@@ -32,7 +32,7 @@ const pending = new Map();
 function channelOwner(owner) {
   const o = String(owner || "");
   if (!o) return "";
-  return /^(group|org|user):/.test(o) ? o : `user:${o}`;
+  return /^(group|org|project|user):/.test(o) ? o : `user:${o}`;
 }
 
 async function flush(key) {

@@ -13,7 +13,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { classifyCommand, escapesRoot } from "./shell-policy.mjs";
+import { classifyCommand, escapesRoot, unprovableInsideRoot } from "./shell-policy.mjs";
+import { ROOT_CASES } from "./shell-policy-root-cases.mjs";
 
 const ROOT = "/home/dev/work";
 
@@ -97,6 +98,131 @@ test("escapesRoot：只在看得懂的時候說出界", () => {
   // 前綴一樣但不是同一個資料夾
   assert.equal(escapesRoot("/home/dev/work-其他/x", ROOT), true);
   // 看不懂的一律當成沒出界（最壞回到現狀）
-  assert.equal(escapesRoot("$HOME/.ssh/id_rsa", ROOT), false);
   assert.equal(escapesRoot("x", ROOT), false);
+  // 2026-11-12 驗收：變數展開證明不了在界內 —— 以前這裡釘的是 false，於是 `cat $HOME/…` 不問就跑。
+  assert.equal(escapesRoot("$HOME/.ssh/id_rsa", ROOT), true);
+  assert.equal(escapesRoot("$PWD/..", ROOT), true);
+  assert.equal(escapesRoot("$env:USERPROFILE\\x", ROOT), true);
 })
+
+test("2026-11-12 驗收：有授權資料夾時，用變數的唯讀指令要問", () => {
+  for (const cmd of [
+    "cat $HOME/Documents/tax.txt",
+    "ls $HOME",
+    "cat $HOME/.bash_history",
+    "grep -r token $HOME/Library",
+    "cat $USER",
+    "ls $PWD/..",
+    'cat "$HOME/notes.txt"',
+  ]) {
+    const v = classifyCommand(cmd, { root: ROOT });
+    assert.equal(v.verdict, "needs_approval", `${cmd} → ${v.verdict}`);
+    assert.ok(v.risk, `${cmd}：卡片上要說得出理由`);
+  }
+  // 單引號不展開、`$1` 與行尾 `$` 不是變數：這些不該多問。
+  for (const cmd of ["grep '$HOME' src/a.ts", "grep 'foo$' src/a.ts", "grep -n 'x$1' src/a.ts"]) {
+    assert.equal(classifyCommand(cmd, { root: ROOT }).verdict, "read_only", cmd);
+  }
+  // 沒有授權資料夾時照原本的分級（不是這條規則的範圍）。
+  assert.equal(classifyCommand("ls $HOME").verdict, "read_only");
+});
+
+test("2026-11-12 驗收：Windows 授權資料夾 —— 磁碟機代號與反斜線路徑會被比對", () => {
+  const WIN = "C:/Users/a/proj";
+  for (const cmd of [
+    "cat C:\\Users\\a\\Documents\\x.txt",
+    "cat C:/Users/a/Documents/x.txt",
+    "type C:\\x.txt",
+    "cat D:\\data\\x.txt",
+    "cat ..\\..\\secret.txt",
+    "cat \\\\server\\share\\x.txt",
+    "cat $env:USERPROFILE\\x.txt",
+  ]) {
+    const v = classifyCommand(cmd, { root: WIN });
+    assert.equal(v.verdict, "needs_approval", `${cmd} → ${v.verdict}`);
+  }
+  for (const cmd of [
+    "cat C:\\Users\\a\\proj\\README.md",
+    "cat c:/users/A/PROJ/src/a.ts",
+    "cat src\\a.ts",
+    "cat src/a.ts",
+  ]) {
+    assert.equal(classifyCommand(cmd, { root: WIN }).verdict, "read_only", cmd);
+  }
+  // 反斜線的 root 也一樣
+  assert.equal(escapesRoot("C:\\Users\\a\\proj\\x", "C:\\Users\\a\\proj"), false);
+  assert.equal(escapesRoot("C:\\Users\\a\\proj-2\\x", "C:\\Users\\a\\proj"), true);
+  // POSIX 授權資料夾碰到磁碟機路徑：當界外
+  assert.equal(escapesRoot("C:\\x", ROOT), true);
+});
+
+test("2026-11-12 第二輪：雙引號裡的 ' 不是單引號，裡外的 $VAR 都要問", () => {
+  const P = "/Users/a/proj";
+  for (const cmd of [
+    `ls "it's" $HOME "it's"`,
+    `echo "'" && ls $HOME && echo "'"`,
+    `cat "x'" $HISTFILE "'"`,
+    `cat "it's $HOME"`,
+    `echo \\' $HOME \\'`,
+    `cat "x\\" '$HOME' "`,
+    `cat "x\\" "'$HOME'"`,
+    `cat \\$HOME`,
+    `cat “'” $HOME “'”`,
+    `cat 'unterminated $HOME`,
+    `cat $PROFILE`,
+    `cat "$env:USERPROFILE\\x"`,
+    `ls ..`,
+  ]) {
+    const v = classifyCommand(cmd, { root: P });
+    assert.equal(v.verdict, "needs_approval", `${cmd} → ${v.verdict}`);
+    assert.ok(v.risk, cmd);
+  }
+  for (const cmd of [`grep '$HOME' src/a.ts`, `grep 'a "$HOME" b' src/a.ts`, `git show HEAD:src/a.ts`]) {
+    assert.equal(classifyCommand(cmd, { root: P }).verdict, "read_only", cmd);
+  }
+});
+
+test("2026-11-12 第二輪：Windows 的 provider 路徑、磁碟機相對路徑、UNC、~、%VAR% 都當界外", () => {
+  const WIN = "C:/Users/a/proj";
+  for (const [root, cmd] of [
+    [WIN, "cat FileSystem::C:\\Users\\a\\Documents\\x.txt"],
+    [WIN, "cat Microsoft.PowerShell.Core\\FileSystem::C:\\x.txt"],
+    ["D:/work/proj", "type C:Users\\a\\Documents\\x.txt"],
+    [WIN, "ls C:"],
+    [WIN, "cat \\\\?\\C:\\x.txt"],
+    [WIN, "cat //server/share/x.txt"],
+    [WIN, "cat ~\\x.txt"],
+    [WIN, "cat %USERPROFILE%\\x.txt"],
+    [WIN, "cat env:USERPROFILE"],
+    [WIN, "cat \\Users\\a\\x.txt"],
+  ]) {
+    const v = classifyCommand(cmd, { root });
+    assert.equal(v.verdict, "needs_approval", `${root} ${cmd} → ${v.verdict}`);
+  }
+  assert.equal(escapesRoot("FileSystem::C:\\Users\\a\\proj\\x", WIN), true);
+  assert.equal(escapesRoot("C:x.txt", WIN), true);
+  assert.equal(escapesRoot("C:\\Users\\a\\proj\\x", WIN), false);
+});
+
+/**
+ * 2026-11-12 第三輪：「每個字都要證明得出在界內」。判定表與引擎那份共用
+ * （shell-policy-root-cases.mjs），這裡跑 daemon 這份。
+ */
+test("2026-11-12 第三輪：共用判定表 —— -Name:value、~ 開頭、引號接起來、大括號、glob、指令替換", () => {
+  const wrong = [];
+  for (const [root, cmd, want] of ROOT_CASES) {
+    const v = classifyCommand(cmd, { root });
+    if (v.verdict !== want) wrong.push(`root=${root} ${cmd} → ${v.verdict}（預期 ${want}）`);
+    if (want === "needs_approval" && !v.risk) wrong.push(`${cmd}：卡片上沒有理由`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+test("unprovableInsideRoot：把證明不了的字原樣列出來（給卡片）", () => {
+  assert.deepEqual(unprovableInsideRoot(`cat .""./x src/a.ts`, "/Users/a/proj"), [`.""./x`]);
+  assert.deepEqual(unprovableInsideRoot("cat -Path:C:\\x.txt src\\a.ts", "C:/Users/a/proj"), ["-Path:C:\\x.txt"]);
+  assert.deepEqual(unprovableInsideRoot("cat 'unterminated", "/Users/a/proj"), ["（引號沒收尾）"]);
+  assert.deepEqual(unprovableInsideRoot("cat /etc/hosts", ""), []);
+  const v = classifyCommand("ls ~+/..", { root: "/Users/a/proj" });
+  assert.match(v.risk, /~\+\/\.\./);
+});

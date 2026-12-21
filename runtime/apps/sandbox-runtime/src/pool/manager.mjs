@@ -14,8 +14,9 @@ import { config } from "../config.mjs";
 import { SandboxError } from "../shared/error.mjs";
 import { log } from "../shared/log.mjs";
 import { emitLifecycleEvent } from "./lifecycle-telemetry.mjs";
-import { effectiveTotalMax, getPoolPolicy } from "./policy.mjs";
+import { effectiveTotalMax, effectiveUserMaxActive, getPoolPolicy, poolPolicyPushed } from "./policy.mjs";
 import { hostAdmission, measureHost } from "./host-admission.mjs";
+import { orgCapVerdict, orgCapsSnapshot } from "./org-caps.mjs";
 
 /** Common lifecycle-event detail payload from a pool entry. */
 function lifecycleDetails(entry, extra = {}) {
@@ -79,6 +80,21 @@ function ownerSlotOf(userId, owner) {
 // callers chain on the existing promise so the second caller observes the
 // first's sandbox via byUser before deciding to allocate fresh.
 const _allocLocks = new Map();
+
+// ── 階段（概覽「環境」卡）────────────────────────────────────────────────────
+// entry.status 永遠是 "ready"，看不出「開機中」「關機中」。這兩段時間沙盒都不在
+// active 裡（或正要離開），查詢只會 404，畫面就分不出「沒開」跟「正在開」。
+// 所以各記一張小表：
+//   · _startingBySession／_startingBySlot：配置進行中的佔位，key 跟 bySession／byUser 一樣（session id、owner slot）
+//   · _releasing：釋放中的墓碑，釋放結束後再留 RELEASING_LINGER_MS，讓每 3 秒輪詢的人看得到
+const _startingBySession = new Map(); // sessionId -> placeholder
+const _startingBySlot = new Map();    // ownerSlot -> placeholder
+// 每一個開機中的佔位（不管有沒有 session／slot）—— 主機上限與每人配額要把它們算進去（2026-11-12 驗收）。
+const _startingAll = new Set();
+const _releasing = new Map();         // sandboxId -> tombstone
+const RELEASING_LINGER_MS = 4_000;
+// 沒有 exec 在跑、最後活動超過這麼久 ＝ 閒置（只是顯示用，回收照 idleAt 算）。
+export const IDLE_PHASE_MS = Number(process.env.SANDBOX_IDLE_PHASE_MS) > 0 ? Number(process.env.SANDBOX_IDLE_PHASE_MS) : 30_000;
 
 let reaperTimer = null;
 
@@ -467,6 +483,10 @@ export function filerExposureReport() {
 }
 
 export async function allocateSandbox(params = {}) {
+  // A boot-time adoption may be about to put this session's/owner's container
+  // back in the pool. Allocating before it lands would open a SECOND container
+  // for the same workspace. Wait for it, but never indefinitely.
+  if (_adoption) await _awaitAdoption();
   const { userId, workspaceOwner } = params;
   // Allocation lock (Layer-2 audit H), keyed by the OWNER SLOT (user+owner) so
   // it also serialises two different members allocating the same group: without
@@ -538,8 +558,23 @@ async function _allocateSandboxInner(params = {}) {
   const sameTarget = (existing) =>
     (existing?.machineId || null) === wantMachine && (existing?.machineRoot ?? "") === wantRoot;
 
+  // 2026-11-12 驗收：釋放中的沙盒不能再交出去。releaseSandboxBody 在把它從 active／bySession／byUser
+  // 拿掉之前，會先 await 收終端機、收本機代理 —— 那段時間裡進來的 allocate 以前會拿到它（reconnect:true），
+  // 下一刻它就被銷毀，這一輪快取著死 id、每個 exec 都 404。等那次釋放跑完再當作沒有現成的沙盒。
+  const awaitIfReleasing = async (existing) => {
+    if (!existing || !_releasing.has(existing.sandboxId)) return false;
+    log("info", "pool.reuse_skipped_releasing", { sandboxId: existing.sandboxId, sessionId });
+    const inflight = _releaseInflight.get(existing.sandboxId);
+    if (inflight) await inflight.catch(() => {});
+    return true;
+  };
+
   if (sessionId && bySession.has(sessionId)) {
-    const existing = active.get(bySession.get(sessionId));
+    let existing = active.get(bySession.get(sessionId));
+    if (await awaitIfReleasing(existing)) {
+      if (bySession.get(sessionId) === existing.sandboxId) bySession.delete(sessionId);
+      existing = null;
+    }
     if (existing && !sameTarget(existing)) {
       log("info", "pool.session_target_changed", { sandboxId: existing.sandboxId, sessionId, from: `${existing.machineId}:${existing.machineRoot ?? ""}`, to: `${wantMachine}:${wantRoot}` });
       bySession.delete(sessionId);
@@ -556,7 +591,8 @@ async function _allocateSandboxInner(params = {}) {
   // S3-backed workspace, so the second tab sees live state from the first
   // (and we avoid two sandboxes racing to write the same S3 prefix).
   if (requestedMode === "user" && byUser.has(ownerSlot)) {
-    const existing = active.get(byUser.get(ownerSlot));
+    let existing = active.get(byUser.get(ownerSlot));
+    if (await awaitIfReleasing(existing)) existing = null;
     if (existing && existing.workspaceMode === "user" && sameTarget(existing)) {
       existing.lastActivityAt = nowMs();
       if (sessionId && !bySession.has(sessionId)) {
@@ -567,7 +603,25 @@ async function _allocateSandboxInner(params = {}) {
       return { entry: existing, fromPool: false, reconnect: true };
     }
     // Stale mapping — fall through and allocate fresh.
-    byUser.delete(ownerSlot);
+    // （釋放中那一台：釋放結束時自己會拿掉對應；這裡只在它還指著舊 id 時刪，不要刪到別人剛放進來的。）
+    if (!existing || byUser.get(ownerSlot) === existing.sandboxId) byUser.delete(ownerSlot);
+  }
+
+  // ── 公司的沙盒上限（平台後台 ▸ 組織，pool/org-caps.mjs）──────────────────
+  // 排在兩段 reuse 之後：接回同一個對話、同一個擁有者那一台永遠不會被它擋到，只有
+  // 「要再開一台新的」才算。開機中的佔位也算進去 —— 不然同一間公司兩個人同時開，
+  // 兩邊都看到還差一台、兩邊都開成功。使用者自己的電腦不算（不吃這台主機）。
+  if (!machine && requestedMode === "user") {
+    const verdict = orgCapVerdict(workspaceOwner, liveAndStarting());
+    if (!verdict.allow) {
+      log("warn", "pool.org_cap_exceeded", { userId, workspaceOwner, orgId: verdict.orgId, active: verdict.active, limit: verdict.limit });
+      throw new SandboxError(
+        "org_sandbox_limit",
+        `This organization already has ${verdict.active} active cloud sandboxes (limit ${verdict.limit}).`,
+        429,
+        { retry_after: 30, org_id: verdict.orgId, active: verdict.active, limit: verdict.limit },
+      );
+    }
   }
 
   // Per-tenant concurrency cap. The quota key is (userId, endUserId): the
@@ -582,10 +636,14 @@ async function _allocateSandboxInner(params = {}) {
   // 只把既有的本機項目從**計數**裡拿掉還不夠：租戶如果已經有 3 個**雲端**沙盒，
   // 他要連自己的電腦時 active_count 仍然是 3 → 一樣被擋。而他連自己的電腦
   // 根本不用我們的資源。
-  if (userId && !machine && config.pool.userMaxActive > 0) {
+  // 後台「每人上限」或 SANDBOX_USER_MAX_ACTIVE（pool/policy.mjs）。
+  const userMaxActive = effectiveUserMaxActive();
+  if (userId && !machine && userMaxActive > 0) {
     const quotaKey = endUserId ? `${userId}::${endUserId}` : userId;
     let active_count = 0;
-    for (const entry of active.values()) {
+    // 開機中的也算（2026-11-12 驗收）：docker 冷開機要好幾秒，以前只數 active，同一個人個人＋專案兩個 slot
+    // （兩把不同的鎖）同時開，兩邊都看到還差一台、兩邊都開成功。佔位在檢查之後同步登記，中間沒有 await。
+    for (const entry of [...active.values(), ..._startingAll]) {
       // **使用者自己的機器不算進配額。**
       //
       // 這個配額存在的理由是**我們這邊的容量**：每一個雲端沙盒是一個真的容器，
@@ -605,15 +663,15 @@ async function _allocateSandboxInner(params = {}) {
       const entryKey = entry.endUserId ? `${entry.userId}::${entry.endUserId}` : entry.userId;
       if (entryKey === quotaKey) active_count += 1;
     }
-    if (active_count >= config.pool.userMaxActive) {
+    if (active_count >= userMaxActive) {
       log("warn", "pool.tenant_quota_exceeded", {
-        userId, endUserId, active: active_count, limit: config.pool.userMaxActive
+        userId, endUserId, active: active_count, limit: userMaxActive
       });
       throw new SandboxError(
         "user_quota_exceeded",
-        `Tenant has ${active_count} active sandboxes (max ${config.pool.userMaxActive})`,
+        `Tenant has ${active_count} active sandboxes (max ${userMaxActive})`,
         429,
-        { retry_after: 10, active: active_count, limit: config.pool.userMaxActive, end_user_id: endUserId || null }
+        { retry_after: 10, active: active_count, limit: userMaxActive, end_user_id: endUserId || null }
       );
     }
   }
@@ -630,7 +688,9 @@ async function _allocateSandboxInner(params = {}) {
   // 主機滿了還是有東西沒回收，讀那句話的人必須分得出來。
   let hostActive = 0;
   let machineActive = 0;
-  for (const e of active.values()) {
+  // 開機中的也算（2026-11-12 驗收）：配置鎖是每個 owner slot 一把，不同使用者同時冷開機互不等待，
+  // 以前每一個都看到 hostActive=9 就各開一台，SANDBOX_POOL_TOTAL_MAX=10 的主機一口氣變成 9+N 台。
+  for (const e of [...active.values(), ..._startingAll]) {
     if (e.machineKind) machineActive += 1;
     else hostActive += 1;
   }
@@ -672,30 +732,48 @@ async function _allocateSandboxInner(params = {}) {
     );
   }
 
-  const created = await backend.createSandbox({
-    userId, sessionId, image, resourceQuota, ttlSec, networkPolicy,
-    // SSH 後端用它解析目標機器；docker / cube 後端會忽略這個欄位。
-    machine,
-    // Phase 4.2: when set, backend should bind-mount this host path into
-    // the container's /workspace (cube backend honours it; stub records
-    // the association for diagnostics only).
-    workspaceMountPath: workspaceMountPath || null,
-    // The agent-next engine sends workspace_owner (user:<id>) + mode "user"
-    // and NO mount path — the docker backend derives the S3 weed-mount
-    // location from these (see docker.mjs resolveWorkspaceLocation).
-    workspaceMode,
-    workspaceOwner,
-    // Tenant tags forwarded to backend (Cube vendor labels them on the VM
-    // for per-tenant resource accounting; stub ignores). end_user_id and
-    // user_id are also reflected here so a backend driver can write them
-    // as cloud labels without needing the manager-level entry shape.
-    metadata: {
-      ...(metadata || {}),
-      user_id: userId || null,
-      end_user_id: endUserId || null,
-      session_id: sessionId || null
-    }
-  });
+  const placeholder = { sessionId: sessionId || null, userId: userId || null, endUserId: endUserId || null, ownerSlot: requestedMode === "user" && userId ? ownerSlot : null, workspaceOwner: requestedMode === "user" ? (workspaceOwner || `user:${userId || ""}`) : null, machineKind: machine?.kind || null, startedAt: nowMs() };
+  if (placeholder.sessionId) _startingBySession.set(placeholder.sessionId, placeholder);
+  if (placeholder.ownerSlot) _startingBySlot.set(placeholder.ownerSlot, placeholder);
+  _startingAll.add(placeholder);
+  const dropPlaceholder = () => {
+    _startingAll.delete(placeholder);
+    if (placeholder.sessionId && _startingBySession.get(placeholder.sessionId) === placeholder) _startingBySession.delete(placeholder.sessionId);
+    if (placeholder.ownerSlot && _startingBySlot.get(placeholder.ownerSlot) === placeholder) _startingBySlot.delete(placeholder.ownerSlot);
+  };
+  let created;
+  try {
+    created = await backend.createSandbox({
+      userId, sessionId, image, resourceQuota, ttlSec, networkPolicy,
+      // Recorded on the container (docker labels) so a restarted process can
+      // adopt it with the caller's own idle window. Other backends ignore it.
+      idleTimeoutSec,
+      // SSH 後端用它解析目標機器；docker / cube 後端會忽略這個欄位。
+      machine,
+      // Phase 4.2: when set, backend should bind-mount this host path into
+      // the container's /workspace (cube backend honours it; stub records
+      // the association for diagnostics only).
+      workspaceMountPath: workspaceMountPath || null,
+      // The agent-next engine sends workspace_owner (user:<id>) + mode "user"
+      // and NO mount path — the docker backend derives the S3 weed-mount
+      // location from these (see docker.mjs resolveWorkspaceLocation).
+      workspaceMode,
+      workspaceOwner,
+      // Tenant tags forwarded to backend (Cube vendor labels them on the VM
+      // for per-tenant resource accounting; stub ignores). end_user_id and
+      // user_id are also reflected here so a backend driver can write them
+      // as cloud labels without needing the manager-level entry shape.
+      metadata: {
+        ...(metadata || {}),
+        user_id: userId || null,
+        end_user_id: endUserId || null,
+        session_id: sessionId || null
+      }
+    });
+  } finally {
+    // 成功時下面馬上 active.set，之後階段由 entry 自己答（還原中仍是 starting）。
+    dropPlaceholder();
+  }
   const entry = makeEntry({
     sandboxId: created.sandboxId,
     workspaceId: created.workspaceId,
@@ -789,6 +867,345 @@ async function _allocateSandboxInner(params = {}) {
       }));
   }
   return { entry, fromPool: false, reconnect: false };
+}
+
+// ── 重啟後認領（adoption）───────────────────────────────────────────────────
+//
+// 以前 sandbox-runtime 一重啟，開機回收器就 `docker rm -f` 掉每一台使用者沙盒，
+// 因為新行程的 active 是空的、認不得它們（2026-10-29 砍掉了一個跑到一半的影片
+// 渲染）。現在改成把還活著、身分對得上的容器重新登記回池子：
+//   · 容器裡的行程、/tmp、裝好的套件、工作區都還在；下一次同 session／同擁有者的
+//     請求會拿到同一台。
+//   · 舊行程記憶體裡的東西沒了：進行中的 exec 串流、長駐行程的 handle（/processes、
+//     它 spawn 的 stdio MCP）、互動式終端機。容器裡的行程可能還在跑，只是新行程
+//     沒有握著它們的 handle。
+//   · 閒置窗從認領的那一刻重新起算，所以閒置回收照常會發生；背景還在吃 CPU 的
+//     （渲染）由 backgroundBusy 量到就會延後。
+//   · 擁有權：entry.userId 取自容器建立時的 label（docker 的 label 建立後不可改，
+//     沙盒裡也改不到），SANDBOX_ENFORCE_OWNERSHIP 照樣只讓它的主人碰得到。
+//   · 不重發 lifecycle 的 "start"：app 那邊那一段使用時間從原本的 start 起算，
+//     舊行程沒送出 close；之後回收時送的 close 正好把它收尾。
+// 後端決定哪些容器可以認領（cube/docker.mjs 的 planAdoption），認不了的照舊回收。
+//
+// 開關：SANDBOX_ADOPT_ON_BOOT=on|off（預設 on；舊名 SANDBOX_ADOPT_ON_START 在新開關沒設時仍有效）。
+// 邊界情況（2026-11-12 補齊）：
+//   · 認不了就收：沒 label／身分對不上／不在跑／健康檢查 unhealthy／privileged／映像名字不是這個部署的
+//     （SANDBOX_ADOPT_REQUIRE_CURRENT_IMAGE=on 時連映像 ID 都要是現在的）／網路不是現在的
+//     SANDBOX_DOCKER_NETWORK（egress_deny 的必須是 none）／掛載模式換過（in-guest ↔ host）／
+//     /workspace 或 /snapshots 的 bind 來源不是這個 owner 今天該掛的地方。
+//   · 超過上限（每人上限，只有上限在重啟之間被調低才會發生）：留有對應的、新的；多的走正常
+//     釋放路徑。SANDBOX_ADOPT_ENFORCE_LIMITS=on|off（預設 on）。
+//     全平台上限只有在這個行程**已經收到** app 推來的政策時才套（poolPolicyPushed）：政策只放在記憶體，
+//     剛開機時 getPoolPolicy() 是環境變數的值，不是舊行程在用的（後台可以把上限調高、或開自動調整），
+//     拿它收容器等於每次上線都砍掉合法的沙盒。還沒推過就全部認領，新的配置照正常上限擋。
+//     公司上限（org caps）同理不在這裡套：那份表也是 app 開機後才推過來的。
+//   · 開機到一半（舊行程在 docker run 之後、ready 探測之前死掉）：年輕的容器在 createSandbox 原本會給的
+//     那段時間內重試 /workspace 探測，過了才當作壞的。
+//   · 釋放到一半：SIGTERM 時 shutdown 先等進行中的釋放（drainForShutdown，有上限）；沒等完的那台下次
+//     開機會被認領、拿到新的閒置窗，安靜下來之後再被回收一次 —— 不會變成沒人管的容器。
+//   · exec 在重啟時進行中：串流是舊行程的子行程，救不回來。shutdown 時每一條還開著的串流都會收到一個
+//     正式的 exit 事件（error: runtime_restarting、retryable: true）再關，不是半路斷線；新行程對一個
+//     認領來的沙盒上不認得的 exec id 回 404 並註明 runtime_restarted。容器裡那個指令可能還在跑。
+//   · 認領進行中進來的請求：allocate 以及所有帶 :id／:sessionId／:userId 的路由都先等認領（最多
+//     SANDBOX_ADOPT_WAIT_MS），不會因為「還沒登記回來」就回 404、讓呼叫端去開第二台。
+//   · 對應重複（同一個 session／owner slot 兩台）：最新的拿到對應，另一台留著但沒有對應，閒置後回收。
+//   · 時鐘偏移：容器的出生時間在我們的未來就夾到現在；閒置窗一律從認領當下重新起算，不拿舊行程的時鐘算。
+//   · cube（CubeMaster）模式：不認領、也不回收 —— 沙盒在 CubeMaster 那邊，這個行程列不出它們的擁有者，
+//     它們在那邊照自己的 TTL 結束。只有 docker 後端支援認領。
+
+let _adoption = null;
+
+/**
+ * Wait (bounded by SANDBOX_ADOPT_WAIT_MS) for a boot-time adoption in flight.
+ * The HTTP dispatcher calls this for every route that addresses a sandbox by
+ * id / session / user, so a request that lands in the adoption window sees
+ * the adopted sandbox instead of a 404 that sends its caller off to allocate
+ * a second container. No-op (one map read) once adoption has finished.
+ */
+export async function awaitPendingAdoption() {
+  if (_adoption) await _awaitAdoption();
+}
+
+/** True while a boot-time adoption is still running. */
+export function adoptionPending() {
+  return _adoption !== null;
+}
+
+/**
+ * SIGTERM path: wait (bounded) for releases already in flight, so a sandbox
+ * whose teardown had started is not left half-released by the exit. Whatever
+ * does not finish in time is still a running, labelled container — the next
+ * boot adopts it and it is reclaimed again when idle.
+ */
+export async function drainForShutdown({ timeoutMs = 5_000 } = {}) {
+  const pending = [..._releaseInflight.values()];
+  if (!pending.length) return { pending: 0, timedOut: false };
+  let timer = null;
+  const timedOut = await Promise.race([
+    Promise.allSettled(pending).then(() => false),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(true), Math.max(0, timeoutMs)); timer.unref?.(); }),
+  ]);
+  if (timer) clearTimeout(timer);
+  log(timedOut ? "warn" : "info", "pool.shutdown_releases_drained", { pending: pending.length, timedOut });
+  return { pending: pending.length, timedOut };
+}
+
+async function _awaitAdoption() {
+  const pending = _adoption;
+  if (!pending) return;
+  const waitMs = Math.max(0, Number(config.pool.adoptWaitMs) || 0);
+  let timer = null;
+  try {
+    await Promise.race([
+      pending.catch(() => {}),
+      new Promise((resolve) => { timer = setTimeout(resolve, waitMs); timer.unref?.(); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Test seam: the promise of the adoption in flight (or the last one). */
+export function _adoptionPromiseForTest() {
+  return _adoption;
+}
+
+/**
+ * Rebuild a pool entry from one adopted record (see docker.mjs planAdoption)
+ * and register it in every map an allocated sandbox lives in.
+ * Exported for tests; production goes through adoptOrphanSandboxes.
+ */
+export function registerAdoptedSandbox(record, backend, { now = nowMs() } = {}) {
+  if (!record?.sandboxId || active.has(record.sandboxId)) return null;
+  const entry = makeEntry({
+    sandboxId: record.sandboxId,
+    workspaceId: record.sandboxId,
+    workspaceDir: "/workspace",
+    userId: record.userId,
+    endUserId: record.endUserId,
+    sessionId: record.sessionId,
+    image: record.image,
+    resourceQuota: record.resourceQuota,
+    networkPolicy: record.networkPolicy,
+    ttlSec: record.ttlSec,
+    // null for a legacy container → the admin policy window, which is also
+    // what an engine-allocated sandbox (no caller window) gets.
+    idleTimeoutSec: record.idleTimeoutSec,
+    metadata: null,
+    workspaceMode: record.workspaceMode,
+    workspaceOwner: record.workspaceOwner,
+    workspaceMountPath: record.workspaceMountPath,
+  });
+  // Born when the container was, not now: the optional max-lifetime cap counts
+  // from leasedAt and must not be reset by a deploy. The IDLE window (set by
+  // makeEntry from `now`) is deliberately fresh.
+  const born = Number(record.createdAt) > 0 && Number(record.createdAt) <= now ? Number(record.createdAt) : now;
+  entry.leasedAt = born;
+  entry.ttlAt = born + Math.max(1, Number(record.ttlSec) || config.pool.ttlSec) * 1000;
+  entry.lastActivityAt = now;
+  entry.idleAt = now + entryIdleSec(entry) * 1000;
+  entry.machineKind = null;
+  entry.machineId = null;
+  entry.machineRoot = "";
+  entry.restorePromise = null; // its environment is the one it already has
+  entry.adopted = true;
+  entry.adoptedAt = now;
+  // Its idle window (and the optional max lifetime) above came from the env
+  // fallback if the app has not pushed its policy to this process yet; see
+  // adoptedReapDeferred, which holds those reaps until it has.
+  entry.adoptPolicyPending = config.pool.adoptDeferReapUntilPolicy !== false && !poolPolicyPushed();
+
+  bindSandboxBackend(entry.sandboxId, backend);
+  active.set(entry.sandboxId, entry);
+  // Mappings: the caller sorts newest-first, so on a collision (two containers
+  // claiming one session / owner slot — a pre-restart race) the newest wins and
+  // the other stays adopted but unmapped: its processes keep running, nothing
+  // routes new work to it, and the idle reaper collects it once it is quiet.
+  let mappedSession = false;
+  let mappedSlot = false;
+  if (entry.sessionId) {
+    const holder = bySession.get(entry.sessionId);
+    if (!holder || !active.has(holder)) { bySession.set(entry.sessionId, entry.sandboxId); mappedSession = true; }
+  }
+  if (entry.workspaceMode === "user" && entry.userId) {
+    const slot = ownerSlotOf(entry.userId, entry.workspaceOwner);
+    const holder = byUser.get(slot);
+    if (!holder || !active.has(holder)) { byUser.set(slot, entry.sandboxId); mappedSlot = true; }
+  }
+  // Read by the limit pass below: when a cap forces a choice, a mapped entry
+  // (something routes to it) is kept before an unmapped duplicate.
+  entry.adoptMapped = mappedSession || mappedSlot;
+  log("info", "pool.adopted", {
+    sandboxId: entry.sandboxId,
+    userId: entry.userId,
+    sessionId: entry.sessionId,
+    workspaceMode: entry.workspaceMode,
+    legacy: !!record.legacy,
+    mappedSession,
+    mappedSlot,
+    ageMs: now - born,
+    // A container whose recorded birth is in OUR future (clock skew between
+    // the previous process / the daemon and this one) is clamped to now.
+    clockSkewClamped: Number(record.createdAt) > now,
+  });
+  emitPoolEvent("created", entry, { adopted: true });
+  return entry;
+}
+
+/**
+ * Boot-time: adopt the previous process's running sandboxes into the pool.
+ * `after` lets the boot path finish the host-mount reconcile first (adoption
+ * re-takes holds on those mounts). Allocations wait on this (bounded).
+ */
+/**
+ * Which adopted entries are over a cap this process enforces on allocate:
+ * the host total (effectiveTotalMax) and the per-tenant SANDBOX_USER_MAX_ACTIVE.
+ * The previous process could not have exceeded them, so this only bites when
+ * a cap was LOWERED across the restart — and then the restart applies the new
+ * cap instead of letting the surplus live on until it idles out.
+ *
+ * Kept first: mapped entries (something routes to them) before unmapped
+ * duplicates, newest before oldest. Anything already in the pool that is not
+ * one of `entries` (an allocate that outran a slow adoption) counts first —
+ * it is never the one dropped. Pure over its inputs; exported for tests.
+ */
+export function adoptedOverLimit(entries, {
+  others = [],
+  // null = the host total is not known at this moment (no pushed policy yet):
+  // it is not applied at all. See adoptHostCap.
+  totalMax = adoptHostCap(),
+  // null = 每人上限這一刻不知道（還沒收到推送）：不套用。見 adoptUserCap（batch 7 F1）。
+  userMaxActive = adoptUserCap(),
+} = {}) {
+  const tenantKey = (e) => (e.endUserId ? `${e.userId}::${e.endUserId}` : e.userId);
+  let host = 0;
+  const perTenant = new Map();
+  for (const e of others) {
+    if (e?.machineKind) continue;
+    host += 1;
+    if (e?.userId) perTenant.set(tenantKey(e), (perTenant.get(tenantKey(e)) || 0) + 1);
+  }
+  const ordered = [...entries].sort((a, b) =>
+    (Number(!!b.adoptMapped) - Number(!!a.adoptMapped)) || ((Number(b.leasedAt) || 0) - (Number(a.leasedAt) || 0)));
+  const over = [];
+  for (const e of ordered) {
+    const key = e.userId ? tenantKey(e) : null;
+    if (totalMax != null && Number(totalMax) > 0 && host >= totalMax) { over.push({ entry: e, reason: "over_host_limit" }); continue; }
+    if (key && Number(userMaxActive) > 0 && (perTenant.get(key) || 0) >= userMaxActive) {
+      over.push({ entry: e, reason: "over_user_limit" });
+      continue;
+    }
+    host += 1;
+    if (key) perTenant.set(key, (perTenant.get(key) || 0) + 1);
+  }
+  return over;
+}
+
+/**
+ * The host total the boot-time limit pass may enforce: the cap the running
+ * service applies to allocations (effectiveTotalMax of the effective policy) —
+ * but only once the app has pushed that policy to THIS process. The pushed
+ * policy lives in memory only, so right after a restart getPoolPolicy() is the
+ * env fallback, which can be far below what the admin set (cap up to 10000, or
+ * adaptive mode); releasing against it would reap a legitimate fleet on every
+ * deploy. Unknown → null → not enforced; new allocations still meet the cap.
+ */
+export function adoptHostCap({ pushed = poolPolicyPushed(), policy = getPoolPolicy() } = {}) {
+  return pushed ? effectiveTotalMax(policy) : null;
+}
+
+/**
+ * The per-user cap the boot-time limit pass may enforce — same rule as adoptHostCap (batch 7 F1). PR #57 made the
+ * per-user cap an admin setting (userCap, pushed with the pool policy, in memory only); before the first push
+ * getPoolPolicy() is the env SANDBOX_USER_MAX_ACTIVE, which can be below what the admin set, and releasing against
+ * it would close a user's live sandboxes on every restart. Unknown → null → not enforced; allocations still meet it.
+ */
+export function adoptUserCap({ pushed = poolPolicyPushed(), policy = getPoolPolicy() } = {}) {
+  return pushed ? effectiveUserMaxActive(policy) : null;
+}
+
+export function adoptOrphanSandboxes({
+  backend = null, instance, after = null,
+  enforceLimits = config.pool.adoptEnforceLimits !== false,
+} = {}) {
+  // Requests that land in the adoption window wait from (at the earliest) now,
+  // for at most adoptWaitMs; the backend must finish its probes inside that.
+  const deadline = nowMs() + Math.max(0, Number(config.pool.adoptWaitMs) || 0);
+  const run = (async () => {
+    if (after) await Promise.resolve(after).catch(() => {});
+    const be = backend || getBackend();
+    if (typeof be?.adoptRunningSandboxes !== "function") {
+      // cube (CubeMaster) and stub: nothing to adopt from here. Cube sandboxes
+      // live in CubeMaster, not on this daemon, and this process has no way to
+      // list them by owner — they are neither adopted nor reaped by a restart
+      // (they run out their own TTL there). See the 重啟後認領 block above.
+      log("info", "pool.adopt_unsupported", { backend: be?.backend || null });
+      return { adopted: [], reaped: [], unsupported: true };
+    }
+    const result = await be.adoptRunningSandboxes(instance ? { instance, deadline } : { deadline });
+    const records = [...(result?.adopted || [])].sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+    const now = nowMs();
+    let entries = [];
+    for (const record of records) {
+      const entry = registerAdoptedSandbox(record, be, { now });
+      if (entry) entries.push(entry);
+    }
+    const reaped = [...(result?.reaped || [])];
+    if (enforceLimits && entries.length) {
+      const mine = new Set(entries);
+      const others = [...active.values(), ..._startingAll].filter((e) => !mine.has(e));
+      const totalMax = adoptHostCap();
+      const userMaxActive = adoptUserCap();
+      if (totalMax == null) {
+        log("info", "pool.adopt_host_cap_skipped", { reason: "pool_policy_not_pushed", adopted: entries.length });
+      }
+      if (userMaxActive == null) {
+        log("info", "pool.adopt_user_cap_skipped", { reason: "pool_policy_not_pushed", adopted: entries.length });
+      }
+      const over = adoptedOverLimit(entries, { others, totalMax, userMaxActive });
+      for (const { entry, reason } of over) {
+        log("warn", "pool.adopt_over_limit", {
+          sandboxId: entry.sandboxId, userId: entry.userId, reason,
+          totalMax, userMaxActive,
+        });
+        // The normal release path: terminals closed, lifecycle "close" sent
+        // (which ends the usage segment the previous process opened), the
+        // durable workspace kept, the container removed.
+        await releaseSandbox(entry.sandboxId).catch((err) =>
+          log("warn", "pool.adopt_over_limit_release_failed", { sandboxId: entry.sandboxId, error: err?.message || String(err) }));
+        reaped.push({ containerId: entry.sandboxId, reason });
+      }
+      const dropped = new Set(over.map((o) => o.entry));
+      entries = entries.filter((e) => !dropped.has(e));
+    }
+    log("info", "pool.adoption_finished", { adopted: entries.length, reaped: reaped.length });
+    return { adopted: entries, reaped };
+  })();
+  _adoption = run;
+  run.catch((err) => log("warn", "pool.adoption_failed", { error: err?.message || String(err) }))
+    .finally(() => { if (_adoption === run) _adoption = null; });
+  return run;
+}
+
+/**
+ * The boot decision, in one testable place: adopt (default) or the old reap.
+ * `reap`/`adopt` are injectable so a test can assert which one ran without a
+ * docker daemon.
+ */
+export function handleBootOrphans({
+  adoptOnStart = config.pool.adoptOnStart,
+  after = null,
+  reap = () => import("../cube/docker.mjs").then(({ reapOrphanContainers }) => reapOrphanContainers()),
+  adopt = adoptOrphanSandboxes,
+} = {}) {
+  if (!adoptOnStart) {
+    const promise = Promise.resolve()
+      .then(() => reap())
+      .catch((err) => log("warn", "sandbox.orphan_reap_skipped", { error: err?.message || String(err) }));
+    return { mode: "reap", promise };
+  }
+  const promise = adopt({ after });
+  return { mode: "adopt", promise: Promise.resolve(promise).catch(() => {}) };
 }
 
 export function getActive(sandboxId) {
@@ -910,7 +1327,26 @@ export function releaseSandbox(sandboxId, { keepWorkspace = false, destroy = tru
 async function releaseSandboxImpl(sandboxId, { keepWorkspace = false, destroy = true } = {}) {
   const entry = active.get(sandboxId);
   if (!entry) return;
+  const tombstone = {
+    sandboxId,
+    sessionId: entry.sessionId || null,
+    userId: entry.userId || null,
+    ownerSlot: entry.workspaceMode === "user" && entry.userId ? ownerSlotOf(entry.userId, entry.workspaceOwner) : null,
+    machineKind: entry.machineKind || null,
+    since: nowMs(),
+    doneAt: null,
+  };
+  _releasing.set(sandboxId, tombstone);
+  try {
+    await releaseSandboxBody(sandboxId, entry, { keepWorkspace, destroy });
+  } finally {
+    tombstone.doneAt = nowMs();
+    const t = setTimeout(() => { if (_releasing.get(sandboxId) === tombstone) _releasing.delete(sandboxId); }, RELEASING_LINGER_MS);
+    t.unref?.();
+  }
+}
 
+async function releaseSandboxBody(sandboxId, entry, { keepWorkspace = false, destroy = true } = {}) {
   // 這個沙盒上開著的互動式終端機要跟著收掉。少了這一條，被回收的沙盒會在終端機
   // 表上留下一列指向已經不存在的容器的 handle，而那個 PTY 行程可能還活著 ——
   // 使用者看到的是一個「還連著」但每一個按鍵都石沉大海的框。
@@ -1002,12 +1438,83 @@ async function releaseSandboxImpl(sandboxId, { keepWorkspace = false, destroy = 
   );
 }
 
+/**
+ * 一台活著的沙盒現在是哪一個階段：
+ *   · releasing — 釋放進行中（墓碑還在）
+ *   · starting  — 已建好容器、環境還原（restorePromise）還沒結束
+ *   · active    — 有 exec／官方終端機在跑，或最後活動在 IDLE_PHASE_MS 之內
+ *   · idle      — 其餘：開著但沒在動，等 idleAt 到了被回收
+ */
+export function sandboxPhase(entry, now = nowMs()) {
+  if (!entry) return "released";
+  if (_releasing.has(entry.sandboxId)) return "releasing";
+  if (entry.restorePromise) return "starting";
+  if (hasRunningExec(entry.sandboxId)) return "active";
+  return now - (entry.lastActivityAt || 0) < IDLE_PHASE_MS ? "active" : "idle";
+}
+
+/** 釋放中的墓碑（釋放結束後再留幾秒）；沒有回 null。 */
+export function releasingTombstone(sandboxId) {
+  return _releasing.get(sandboxId) || null;
+}
+
+function findReleasing(match) {
+  for (const t of _releasing.values()) if (match(t)) return t;
+  return null;
+}
+
+/**
+ * 依 session id 查階段。活著的 → { phase, entry }；配置中 → { phase:"starting", placeholder }；
+ * 剛釋放 → { phase:"releasing", tombstone }；都沒有 → null（呼叫端回 404）。
+ */
+export function lookupSessionPhase(sessionId) {
+  const entry = findSessionSandbox(sessionId);
+  if (entry) return { phase: sandboxPhase(entry), entry };
+  const placeholder = sessionId ? _startingBySession.get(sessionId) : null;
+  if (placeholder) return { phase: "starting", placeholder };
+  const tombstone = sessionId ? findReleasing((t) => t.sessionId === sessionId) : null;
+  if (tombstone) return { phase: "releasing", tombstone };
+  return null;
+}
+
+/** 同上，依（使用者、工作區擁有者）的 slot 查。 */
+export function lookupUserPhase(userId, owner) {
+  if (!userId) return null;
+  const entry = findUserSandbox(userId, owner);
+  if (entry) return { phase: sandboxPhase(entry), entry };
+  const slot = ownerSlotOf(userId, owner);
+  const placeholder = _startingBySlot.get(slot);
+  if (placeholder) return { phase: "starting", placeholder };
+  const tombstone = findReleasing((t) => t.ownerSlot === slot);
+  if (tombstone) return { phase: "releasing", tombstone };
+  return null;
+}
+
+/** 活著的＋開機中的（佔位）。公司上限要兩者一起數。 */
+function liveAndStarting() {
+  const starting = new Set([..._startingBySession.values(), ..._startingBySlot.values()]);
+  return [...active.values(), ...starting];
+}
+
+/** 此刻活著的雲端沙盒 id（使用者自己的電腦不算）——「依主機負載動態調整 CPU」只調這些。 */
+export function listCloudSandboxIds() {
+  const ids = [];
+  for (const e of active.values()) if (!e.machineKind) ids.push(e.sandboxId);
+  return ids;
+}
+
+/** 每間公司的沙盒上限與此刻用量（GET /v1/pool/org-caps）。 */
+export function orgSandboxUsage() {
+  return orgCapsSnapshot(liveAndStarting());
+}
+
 export function listActive() {
   return Array.from(active.values()).map((entry) => ({
     sandboxId: entry.sandboxId,
     workspaceId: entry.workspaceId,
     userId: entry.userId,
     sessionId: entry.sessionId,
+    workspaceOwner: entry.workspaceOwner || null,
     status: entry.status,
     leasedAt: entry.leasedAt,
     lastActivityAt: entry.lastActivityAt,
@@ -1127,6 +1634,34 @@ export function countMachineSandboxes(machineId) {
 // signalling "internal but reachable") so tests can drive the reaper
 // without waiting on the 1s setInterval. Returns the list of sandboxIds
 // it released so callers can verify which were eligible.
+/**
+ * True while an adopted entry must not be idle- or lifetime-reaped: the admin
+ * policy (idle minutes, max lifetime) lives in memory only, so right after a
+ * restart getPoolPolicy() is the env fallback, which may be STRICTER than the
+ * admin setting (SANDBOX_MAX_LIFETIME=on while the admin turned it off; a
+ * shorter idle window) and would reap a sandbox the old process would have
+ * kept. Held until the app pushes (then its idle deadline is recomputed from
+ * the real window) or until adoptPolicyGraceMs passes with no push — the app
+ * pushes on its first turn, so no push means nobody is using it, and the env
+ * policy applies from then on.
+ */
+export function adoptedReapDeferred(entry, now = nowMs(), {
+  pushed = poolPolicyPushed(), graceMs = config.pool.adoptPolicyGraceMs,
+} = {}) {
+  if (!entry?.adoptPolicyPending) return false;
+  if (pushed) {
+    entry.adoptPolicyPending = false;
+    if (entry.idleAt != null) entry.idleAt = entry.lastActivityAt + entryIdleSec(entry) * 1000;
+    log("info", "pool.adopt_policy_applied", { sandboxId: entry.sandboxId, idleAt: entry.idleAt });
+    return false;
+  }
+  const limit = Number(entry.adoptedAt) + Math.max(0, Number(graceMs) || 0);
+  if (now < limit) return true;
+  entry.adoptPolicyPending = false;
+  log("info", "pool.adopt_policy_wait_expired", { sandboxId: entry.sandboxId, waitedMs: now - entry.adoptedAt });
+  return false;
+}
+
 export function _runReaperPass() {
   const now = nowMs();
   const released = [];
@@ -1173,6 +1708,7 @@ export function _runReaperPass() {
     //
     // 絕對壽命留成**選用**的保險（平台設定的開關＋小時數，預設關）：開了就是到了就回收，
     // 不管在不在跑 —— 那正是它存在的理由（`sleep infinity` 釘住位子）。reason 是 max_lifetime。
+    if (adoptedReapDeferred(entry, now)) continue;
     const policy = getPoolPolicy();
     if (policy.maxLifetime.enabled && now > entry.leasedAt + policy.maxLifetime.hours * 3_600_000) {
       log("info", "pool.reap_max_lifetime", { sandboxId: entry.sandboxId, aliveMs: now - entry.leasedAt });

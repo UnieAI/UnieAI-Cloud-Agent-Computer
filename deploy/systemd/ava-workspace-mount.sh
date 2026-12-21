@@ -21,16 +21,78 @@ MOUNT_ROOT="${MOUNT_ROOT:-/mnt/ava}"
 FILER_CONTAINER="${AVA_FILER_CONTAINER:-uac2-seaweedfs}"
 WEED="${AVA_WEED:-/home/ubuntu/.local/bin/weed}"
 
+# FOLLOWING THE FILER WHILE MOUNTED (2026-11-12). Resolving at start fixed the
+# reboot case, not the other one: the filer container was RECREATED at 16:51
+# (new IP .3) while this mount kept running against the old .4. weed does not
+# notice — the root stays listed and answers from cache, but every lookup it
+# has to ask the filer about returns EIO ("dial tcp …:18888: connection
+# refused" in the unit's journal), so sandbox-runtime refused every new cloud
+# sandbox as `workspace_tree_mount_dead` for 3.7 hours, until somebody
+# restarted this unit by hand. The cloud browser runs inside those sandboxes,
+# so it reported itself unreachable for the same 3.7 hours.
+#
+# So while weed runs, this script keeps resolving the container's address and,
+# when it changes, stops weed and exits 75: systemd's Restart=always remounts
+# against the new address within RestartSec. A container that is merely DOWN
+# (empty answer) is not a move — weed reconnects by itself if it comes back at
+# the same address, and we remount once it comes back at another.
+#
+#   AVA_FILER_WATCH=on|off            (default on; ignored with AVA_FILER, a fixed address has nothing to follow)
+#   AVA_FILER_WATCH_INTERVAL_SEC=<n>  seconds between looks (default 30)
+FILER_WATCH="${AVA_FILER_WATCH:-on}"
+case "$FILER_WATCH" in
+  on|off) ;;
+  *) echo "AVA_FILER_WATCH must be 'on' or 'off', got '$FILER_WATCH'" >&2; exit 2 ;;
+esac
+WATCH_INTERVAL="${AVA_FILER_WATCH_INTERVAL_SEC:-30}"
+case "$WATCH_INTERVAL" in
+  ''|*[!0-9]*|0) echo "AVA_FILER_WATCH_INTERVAL_SEC must be a positive whole number of seconds, got '$WATCH_INTERVAL'" >&2; exit 2 ;;
+esac
+
+# WHICH NETWORK (2026-11-12). The old lookup joined every network's IP with no
+# separator: uac2-seaweedfs is on two (copilot-v2_default 192.168.32.3 and
+# copilot-v2_sites-storage 10.251.2.2), so it produced `192.168.32.310.251.2.2`
+# and weed dialed nonsense. Now the lookup lists `network=ip` per line and:
+#   · AVA_FILER_NETWORK=<name> picks that network's address (the prod script's
+#     convention, ava-prod-workspace-mount.sh);
+#   · unset, a container on exactly one network uses it;
+#   · unset, a container on several is REFUSED (exit 2, naming them) — guessing
+#     the wrong one mounts a tree that answers nothing.
+FILER_NETWORK="${AVA_FILER_NETWORK:-}"
+
+filer_networks() {
+  docker inspect "$FILER_CONTAINER" \
+    --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}}{{"\n"}}{{end}}' 2>/dev/null || true
+}
+
+# Prints the address (empty = container down / not found). Returns 3 when the
+# container is on several networks and AVA_FILER_NETWORK does not say which.
+resolve_filer_ip() {
+  lines="$(filer_networks)"
+  if [ -n "$FILER_NETWORK" ]; then
+    printf '%s\n' "$lines" | awk -F= -v n="$FILER_NETWORK" '$1 == n { print $2; exit }'
+    return 0
+  fi
+  ips="$(printf '%s\n' "$lines" | awk -F= 'NF >= 2 && $2 != "" { print $2 }')"
+  if [ "$(printf '%s\n' "$ips" | grep -c .)" -gt 1 ]; then
+    echo "'$FILER_CONTAINER' is on several networks ($(printf '%s\n' "$lines" | awk -F= 'NF >= 2 && $2 != "" { printf "%s ", $0 }')) — set AVA_FILER_NETWORK to the one this host reaches" >&2
+    return 3
+  fi
+  printf '%s\n' "$ips"
+}
+
 if [ -n "${AVA_FILER:-}" ]; then
   filer="$AVA_FILER"
+  FILER_WATCH=off
 else
-  ip="$(docker inspect "$FILER_CONTAINER" \
-        --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2>/dev/null || true)"
+  rc=0
+  ip="$(resolve_filer_ip)" || rc=$?
+  if [ "$rc" -eq 3 ]; then exit 2; fi
   if [ -z "$ip" ]; then
     # Exit non-zero rather than mounting nothing: systemd restarts us, and the
     # runtime keeps refusing allocation with a reason. A unit that stays
     # "active" while unmounted is the failure this whole file is about.
-    echo "cannot resolve the filer address from container '$FILER_CONTAINER' — is it running?" >&2
+    echo "cannot resolve the filer address from container '$FILER_CONTAINER'${FILER_NETWORK:+ on network '$FILER_NETWORK'} — is it running?" >&2
     exit 1
   fi
   filer="$ip:8888"
@@ -104,7 +166,9 @@ if [ -z "$gid_map" ]; then
     "See docs/ops/ava-workspace-group-access.md" >&2
 fi
 
-exec "$WEED" mount \
+# Not `exec`: this shell stays as the unit's main process so it can follow the
+# filer (above). systemd still stops weed with the rest of the unit's cgroup.
+"$WEED" mount \
   -filer="$filer" \
   -filer.path=/buckets \
   -dir="$MOUNT_ROOT" \
@@ -112,4 +176,28 @@ exec "$WEED" mount \
   -volumeServerAccess=filerProxy \
   -defaultPermissions=true \
   ${gid_map:+"$gid_map"} \
-  -dirAutoCreate
+  -dirAutoCreate &
+weed_pid=$!
+# A stop is a clean exit (0): this shell exits by itself after stopping weed, and systemd would count 143 as a failure.
+trap 'kill -TERM "$weed_pid" 2>/dev/null || true; wait "$weed_pid" 2>/dev/null || true; exit 0' TERM INT
+
+if [ "$FILER_WATCH" = on ]; then
+  while kill -0 "$weed_pid" 2>/dev/null; do
+    # Backgrounded so a TERM from systemd is handled now, not after the sleep.
+    sleep "$WATCH_INTERVAL" &
+    wait $! || true
+    kill -0 "$weed_pid" 2>/dev/null || break
+    # An ambiguous answer (rc 3) is not a move: start already proved one network.
+    current="$(resolve_filer_ip 2>/dev/null)" || current=""
+    if [ -n "$current" ] && [ "$current:8888" != "$filer" ]; then
+      echo "the filer moved: mounted from $filer, '$FILER_CONTAINER' is now at $current:8888 — stopping so systemd remounts against it" >&2
+      kill -TERM "$weed_pid" 2>/dev/null || true
+      wait "$weed_pid" 2>/dev/null || true
+      exit 75
+    fi
+  done
+fi
+
+status=0
+wait "$weed_pid" || status=$?
+exit "$status"

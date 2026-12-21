@@ -3,11 +3,12 @@ export { supportsNativeAgent } from "./native-capability.mjs";
 export { SESSION_GRANT_TOOLS, LEGACY_SESSION_GRANT_TOOLS, FULL_SESSION_GRANT_DAEMON, sessionGrantTools } from "./session-grant.mjs";
 export { mintApprovalToken, verifyApprovalToken, createNonceRegistry, APPROVAL_TTL_MS } from "./approval.mjs";
 export { containPath } from "./contain.mjs";
+export { findSymlinkEscapes, describeSymlinkCheck, checkPathCandidates, globMatch, SYMLINK_CHECK_LIMITS } from "./symlink-escape.mjs";
 export { chromeLaunchRefusal, KEYCHAIN_FREE_FLAGS } from "./chrome-launch-policy.mjs";
 export { REDACTION_KINDS, redactionMarkersIn, redactedWriteRefusal } from "./redaction.mjs";
 export { workspacePath } from "./workspace.mjs";
 export {
-  isReadOnlyCommand, bashDestructiveRisk, isHardDenied, classifyCommand,
+  isReadOnlyCommand, bashDestructiveRisk, isHardDenied, classifyCommand, literalPathCandidates, linkFollowingFlags,
   READ_ONLY_COMMANDS, READ_ONLY_GIT, WRITES_VIA_SHELL, HARD_DENYLIST, HARD_DENIALS, hardDenyReason,
 } from "./shell-policy.mjs";
 export {

@@ -5,7 +5,7 @@ export function supportsNativeAgent(ops: readonly string[] | null | undefined, v
 export type ApprovalOp = "exec" | "writeFile" | "deleteFile" | "ensureDir" | "terminalOpen" | "mcpCall" | "agentSession";
 export type RelayOp =
   | "exec" | "readFile" | "readFileBytes" | "writeFile" | "statFile" | "listFiles" | "deleteFile" | "ensureDir" | "cancel"
-  | "terminalOpen" | "terminalInput" | "terminalResize" | "terminalSignal" | "terminalClose" | "terminalReplay"
+  | "terminalOpen" | "terminalInput" | "terminalResize" | "terminalSignal" | "terminalClose" | "terminalReplay" | "terminalStatus"
   | "mcpList" | "mcpCall"
   | "nativeHarness"
   | "pluginManage"
@@ -72,6 +72,31 @@ export function verifyApprovalToken(
 ): VerifyResult;
 export function createNonceRegistry(opts?: { ttlMs?: number; now?: () => number }): NonceRegistry;
 export function containPath(root: string, requested: string, opts?: { realpath?: (p: string) => string; windows?: boolean }): ContainResult;
+/** 唯讀指令在這台電腦上會不會經由符號連結讀到授權資料夾外面（symlink-escape.mjs）。 */
+export type SymlinkCheckResult =
+  | { ok: true }
+  | { ok: false; reason: "symlink_escape"; escapes: { word: string; target: string }[] }
+  | { ok: false; reason: "unverifiable"; detail: string };
+export const SYMLINK_CHECK_LIMITS: Readonly<{ maxCandidates: number; maxLookups: number; maxDirEntries: number; timeoutMs: number }>;
+export function findSymlinkEscapes(command: string, opts: {
+  root: string;
+  aliases?: string[];
+  cwd?: string;
+  windows?: boolean;
+  fs?: {
+    realpath: (p: string) => Promise<string> | string;
+    readdir: (p: string) => Promise<{ name: string; link: boolean }[]> | { name: string; link: boolean }[];
+  };
+  limits?: Partial<{ maxCandidates: number; maxLookups: number; maxDirEntries: number; timeoutMs: number }>;
+}): Promise<SymlinkCheckResult>;
+export function describeSymlinkCheck(result: SymlinkCheckResult): string | null;
+export function checkPathCandidates(candidates: { text: string; glob: boolean }[] | null, opts: Parameters<typeof findSymlinkEscapes>[1]): Promise<SymlinkCheckResult>;
+/** 線性時間、不分大小寫的萬用字元比對（`*`、`?`、`[...]`）。 */
+export function globMatch(pattern: string, name: string): boolean;
+/** 分類器判成界內的字面路徑候選（給 realpath 再查一次）。`null` ＝ 拆不開。 */
+export function literalPathCandidates(cmd: string, opts?: { root?: string; aliases?: string[] }): { text: string; glob: boolean }[] | null;
+/** 遞迴時會跟著符號連結走的旗標（`grep -R`、`rg -L`、`find -L`……）。 */
+export function linkFollowingFlags(cmd: string, opts?: { windows?: boolean }): string[];
 export function workspacePath(root: string | null | undefined, requested: string | null | undefined): string | null;
 export function isReadOnlyCommand(raw: string): boolean;
 export function bashDestructiveRisk(cmd: string): string | null;

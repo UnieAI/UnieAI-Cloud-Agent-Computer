@@ -52,6 +52,10 @@ import {
   createDockerClient,
 } from "./docker.mjs";
 
+// 這支測的是 in-guest 掛載路徑（entrypoint 自己 weed-mount、容器要帶 FUSE 旗標）。程式碼預設已改成
+// host-premounted（ISS-0432 B2-7），所以這裡明講 in-guest，不靠預設值。
+process.env.SANDBOX_WORKSPACE_MOUNT = "in-guest";
+
 const execFile = promisify(execFileCb);
 
 /* ── A 腿：不需要 docker ──────────────────────────────────────────────── */

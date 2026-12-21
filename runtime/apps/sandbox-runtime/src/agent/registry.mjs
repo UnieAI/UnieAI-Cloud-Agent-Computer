@@ -7,8 +7,13 @@ export function createAgentRegistry({ maxBytes = 8 << 20, reapMs = 300000 } = {}
   const records = new Map();
   function get(sandboxId, id) {
     const r = records.get(id);
-    if (!r || r.sandboxId !== sandboxId) throw new SandboxError("agent_gone", "Unknown local agent session", 404);
+    // 共用行程（spec.shared）：同範圍（使用者＋機器＋資料夾）的其他 sandbox 也能用。
+    if (!r || (r.sandboxId !== sandboxId && !sameScope(r, sandboxId))) throw new SandboxError("agent_gone", "Unknown local agent session", 404);
     return r;
+  }
+  function sameScope(r, sandboxId) {
+    if (!r.scope) return false;
+    try { return r.backend.agentScope(sandboxId) === r.scope; } catch { return false; }
   }
   function emit(r, event) {
     if (!r.live && !event.exit) return;
@@ -45,7 +50,12 @@ export function createAgentRegistry({ maxBytes = 8 << 20, reapMs = 300000 } = {}
     async open(sandboxId, backend, spec) {
       if (typeof backend.openAgentSession !== "function") throw new SandboxError("local_agent_unsupported", "This sandbox cannot host a native agent", 501);
       const handle = await backend.openAgentSession(sandboxId, spec);
-      const r = { id: randomUUID(), sandboxId, handle, live: true, seq: 0, frames: [], bytes: 0, clients: new Set(), timer: null };
+      const r = { id: randomUUID(), sandboxId, handle, live: true, seq: 0, frames: [], bytes: 0, clients: new Set(), timer: null, scope: null, backend: null };
+      // 只有明說 shared 的才共用；其他維持「綁死開它的那個 sandbox」。
+      if (spec?.shared === true && typeof backend.agentScope === "function") {
+        r.scope = backend.agentScope(sandboxId) ?? null;
+        if (r.scope) r.backend = backend;
+      }
       records.set(r.id, r);
       handle.on("acp", acp => emit(r, { acp }));
       handle.on("note", note => emit(r, { note }));
@@ -81,6 +91,13 @@ export function createAgentRegistry({ maxBytes = 8 << 20, reapMs = 300000 } = {}
     },
     async release(sandboxId) {
       await Promise.allSettled([...records.values()].filter(r => r.sandboxId === sandboxId).map(async r => {
+        // 共用行程還有同範圍的 sandbox 活著 → 改綁過去，不關。
+        // manager 在 backend 拆掉 sandbox 之前呼叫這裡，所以自己還在表裡，要排除。
+        if (r.scope && r.live && typeof r.backend.agentScopePeer === "function") {
+          let peer = null;
+          try { peer = r.backend.agentScopePeer(r.scope, sandboxId); } catch { peer = null; }
+          if (peer && peer !== sandboxId) { r.sandboxId = peer; return; }
+        }
         try { await r.handle.close(); }
         finally {
           finish(r, { code: null, signal: null, closedByClient: true });
