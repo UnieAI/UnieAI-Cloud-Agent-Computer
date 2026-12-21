@@ -10,12 +10,12 @@ export function createLibraryServer(directory) {
       res.end(JSON.stringify(value));
     };
     if (req.method !== "GET") return send(405, { error: "read_only" });
-    if (req.url === "/healthz") return send(200, { service: "library-store" });
-    if (req.url !== "/v1/current") return send(404, { error: "not_found" });
+    if (req.url !== "/v1/current" && req.url !== "/healthz") return send(404, { error: "not_found" });
     try {
       const catalog = await readCatalog(directory);
       const active = catalog.releases.find((r) => r.id === catalog.current);
-      return active ? send(200, { image: active.image, id: active.id }) : send(503, { error: "no_release" });
+      if (!active) return send(503, { error: "no_release" });
+      return req.url === "/healthz" ? send(200, { service: "library-store", release: active.id }) : send(200, { image: active.image, id: active.id });
     } catch {
       return send(503, { error: "catalog_unavailable" });
     }

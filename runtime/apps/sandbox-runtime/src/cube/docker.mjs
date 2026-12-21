@@ -477,6 +477,7 @@ export function buildDockerRunArgs({
   // replace the image's mounting entrypoint. Absent → unchanged behaviour.
   binds = [],
   libraryImage = null,
+  libraryPythonSite = null,
   entrypoint = null,
   command = [],
   // The guest only needs FUSE when it mounts its own workspace.
@@ -583,7 +584,7 @@ export function buildDockerRunArgs({
   // 不需要有這個群組。docker exec（bash 工具、終端機、快照）沿用容器的附加群組。
   for (const gid of groupAdd) args.push("--group-add", String(gid));
   for (const bind of binds) args.push("-v", bind);
-  if (libraryImage) args.push(...libraryMountArgs(libraryImage));
+  if (libraryImage) args.push(...libraryMountArgs(libraryImage, libraryPythonSite));
   if (entrypoint) args.push("--entrypoint", entrypoint);
   if (cpus) args.push("--cpus", String(cpus));
   if (memoryMb) {
@@ -1380,7 +1381,7 @@ export function createDockerClient({
       if (libraryImage && (!hostMountMode || !effectiveNoNewPrivileges || !capDropAll)) {
         throw new SandboxError("library_isolation_required", "Shared libraries require an unprivileged host-mounted sandbox", 503);
       }
-      await prepareLibrary(libraryImage);
+      const libraryPythonSite = await prepareLibrary(libraryImage, image);
       const { bucket, subpath } = resolveWorkspaceLocation({
         workspaceMountPath, workspaceMode, workspaceOwner,
       });
@@ -1472,6 +1473,7 @@ export function createDockerClient({
       const runArgs = buildDockerRunArgs({
         image: imageOverride || image,
         libraryImage,
+        libraryPythonSite,
         env: containerEnv,
         network,
         networkPolicy,

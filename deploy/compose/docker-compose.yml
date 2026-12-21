@@ -88,6 +88,14 @@ services:
     environment:
       CAC_LIBRARY_STATE: /catalog
       CAC_LIBRARY_PORT: "4040"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4040/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    read_only: true
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
     volumes:
       - ${CAC_LIBRARY_STATE:-./library-catalog}:/catalog:ro
     networks: [ store ]

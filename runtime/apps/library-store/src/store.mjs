@@ -65,6 +65,8 @@ export async function addPackage(directory, { ecosystem, spec, repository, base,
     if (active && (active.repository !== repository || active.base !== base || active.platform !== platform)) {
       throw new Error("Use a separate catalog directory for a different base, platform, or repository");
     }
+    const existing = active?.packages.find((p) => p.ecosystem === pkg.ecosystem && p.name === pkg.name);
+    if (existing?.version === pkg.version) return active;
     const packages = (active?.packages ?? []).filter((p) => !(p.ecosystem === pkg.ecosystem && p.name === pkg.name));
     packages.push(pkg);
     packages.sort((a, b) => a.ecosystem.localeCompare(b.ecosystem) || a.name.localeCompare(b.name));

@@ -3,7 +3,7 @@
  * and reconcile it into the workspace manifest.
  *
  * Phase 1 strategy: trust the package managers' own list commands and
- * record their output verbatim. We do NOT try to parse the install
+ * record their output, excluding the shared platform library. We do NOT try to parse the install
  * command itself (`pip install pandas==2.2.1`) because that's brittle —
  * extras (`pkg[ext]`), VCS specifiers (`git+https://...`), editable
  * installs, and `-r requirements.txt` all confuse a regex. Reading
@@ -16,6 +16,7 @@
  */
 
 import { log } from "../shared/log.mjs";
+import { LIBRARY_MOUNT } from "../cube/shared-library.mjs";
 import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 
 import { appendCaptureLog, readManifest, writeManifest } from "./manifest.mjs";
@@ -69,12 +70,25 @@ async function quickExec({ backend, sandboxId, command }) {
  * is reachable, which signals the caller to leave manifest.python
  * alone (vs. wiping it to an empty list — that would lie about state).
  */
+// pip's verbose JSON includes the installation path. Recording a platform
+// library in a user's manifest would reinstall that release in every new
+// sandbox (or resurrect an older release after the operator updates it).
+export function privatePythonPackages(packages) {
+  return packages
+    .filter((p) => p && typeof p.name === "string" &&
+      p.location !== LIBRARY_MOUNT && !String(p.location ?? "").startsWith(LIBRARY_MOUNT + "/"))
+    .map((p) => ({
+      name: String(p.name),
+      version: typeof p.version === "string" ? p.version : null
+    }));
+}
+
 async function readPythonPackages({ backend, sandboxId }) {
   const candidates = [
-    "pip list --format=json --disable-pip-version-check 2>/dev/null",
-    "pip3 list --format=json --disable-pip-version-check 2>/dev/null",
-    "python -m pip list --format=json --disable-pip-version-check 2>/dev/null",
-    "python3 -m pip list --format=json --disable-pip-version-check 2>/dev/null",
+    "pip list --format=json --verbose --disable-pip-version-check 2>/dev/null",
+    "pip3 list --format=json --verbose --disable-pip-version-check 2>/dev/null",
+    "python -m pip list --format=json --verbose --disable-pip-version-check 2>/dev/null",
+    "python3 -m pip list --format=json --verbose --disable-pip-version-check 2>/dev/null",
     "uv pip list --format=json 2>/dev/null"
   ];
   for (const cmd of candidates) {
@@ -83,12 +97,7 @@ async function readPythonPackages({ backend, sandboxId }) {
     try {
       const parsed = JSON.parse(res.stdout);
       if (!Array.isArray(parsed)) continue;
-      return parsed
-        .filter((p) => p && typeof p.name === "string")
-        .map((p) => ({
-          name: String(p.name),
-          version: typeof p.version === "string" ? p.version : null
-        }));
+      return privatePythonPackages(parsed);
     } catch {
       /* try next candidate */
     }

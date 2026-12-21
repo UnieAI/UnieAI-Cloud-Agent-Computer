@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildDockerRunArgs, createDockerClient } from "./docker.mjs";
-import { createLibraryPreparer, libraryEnvironment, resolveLibraryImage, validLibraryMount } from "./shared-library.mjs";
+import { createLibraryPreparer, libraryEnvironment, resolveLibraryImage, validLibraryMount, validateLibraryCompatibility } from "./shared-library.mjs";
 
 const repository = "registry.example.com/cac/libraries";
 const ref = repository + "@sha256:" + "a".repeat(64);
+const baseRef = "registry.example.com/cac/sandbox@sha256:" + "b".repeat(64);
+const baseImage = "sandbox:local";
+const base = { Id: "sha256:" + "c".repeat(64), RepoDigests: [baseRef], Os: "linux", Architecture: "arm64" };
+const lib = { Os: "linux", Architecture: "arm64", Config: { Labels: { "unieai.library.base": baseRef, "unieai.library.python": "1" } } };
+const site = "/usr/local/lib/python3.11/site-packages";
+
 
 test("library is opt-in and catalog accepts only an immutable approved image", async () => {
   assert.equal(await resolveLibraryImage({}), null);
@@ -17,25 +23,43 @@ test("library is opt-in and catalog accepts only an immutable approved image", a
   await assert.rejects(resolveLibraryImage({ ...env, SANDBOX_LIBRARY_IMAGE: ref }), { code: "library_config" });
 });
 
-test("offline miss fails closed; parallel allocations share one host pull", async () => {
+test("offline miss fails closed; parallel allocations share one host pull and one Python probe", async () => {
   const calls = [];
+  let pulled = false;
   const runner = async (args) => {
     calls.push(args);
-    if (args[0] === "image") throw new Error("missing");
+    if (args[0] === "image" && args.at(-1) === baseImage) return JSON.stringify(base);
+    if (args[0] === "image" && !pulled) throw new Error("missing");
+    if (args[0] === "image") return JSON.stringify(lib);
+    if (args[0] === "pull") { pulled = true; return ""; }
+    if (args[0] === "run") return site;
+    throw new Error("unexpected docker command");
   };
-  await assert.rejects(createLibraryPreparer(runner, () => "never")(ref), { code: "library_image_missing" });
-  assert.equal(calls.length, 1);
+  await assert.rejects(createLibraryPreparer(runner, () => "never")(ref, baseImage), { code: "library_image_missing" });
+  assert.equal(calls.length, 2);
   calls.length = 0;
   const prepare = createLibraryPreparer(runner, () => null);
-  await Promise.all([prepare(ref), prepare(ref)]);
-  assert.deepEqual(calls, [["image", "inspect", ref], ["pull", ref]]);
+  assert.deepEqual(await Promise.all([prepare(ref, baseImage), prepare(ref, baseImage)]), [site, site]);
+  assert.equal(calls.filter((args) => args[0] === "pull").length, 1);
+  assert.equal(calls.filter((args) => args[0] === "run").length, 1);
+  assert.equal(await prepare(ref, baseImage), site);
+  assert.equal(calls.filter((args) => args[0] === "run").length, 1, "immutable base probe is reused");
+});
+
+test("library base and architecture must match the running sandbox image", () => {
+  assert.deepEqual(validateLibraryCompatibility(lib, base), { python: true });
+  assert.deepEqual(validateLibraryCompatibility(lib, { ...base, Id: baseRef.split("@")[1], RepoDigests: [] }), { python: true });
+  assert.throws(() => validateLibraryCompatibility(lib, { ...base, Architecture: "amd64" }), { code: "library_incompatible_base" });
+  assert.throws(() => validateLibraryCompatibility(lib, { ...base, RepoDigests: [] }), { code: "library_incompatible_base" });
+  assert.throws(() => validateLibraryCompatibility({ ...lib, Config: {} }, base), { code: "library_invalid_image" });
 });
 
 test("docker arguments mount the pinned library read-only and expose both language paths", () => {
-  const args = buildDockerRunArgs({ image: "sandbox:local", env: { PYTHONPATH: "/workspace/lib" }, libraryImage: ref, fuseFlags: false });
+  const args = buildDockerRunArgs({ image: "sandbox:local", env: { PYTHONPATH: "/workspace/lib" }, libraryImage: ref, libraryPythonSite: site, fuseFlags: false });
   assert.ok(args.includes("type=image,source=" + ref + ",target=/opt/cac-library,readonly"));
   assert.ok(args.includes("unieai.library-image=" + ref));
-  assert.ok(args.includes("PYTHONPATH=/workspace/lib:/opt/cac-library/python"));
+  assert.ok(args.includes("PYTHONPATH=/workspace/lib"));
+  assert.ok(args.includes("type=image,source=" + ref + ",target=" + site + "/cac-library.pth,image-subpath=python-library.pth,readonly"));
   assert.ok(args.includes("NODE_PATH=/opt/cac-library/node/node_modules"));
   assert.ok(!buildDockerRunArgs({ image: "sandbox:local" }).some((x) => x.includes("/opt/cac-library")));
   assert.deepEqual(libraryEnvironment({ PATH: "/usr/bin" }).PATH, "/usr/bin");
@@ -43,11 +67,19 @@ test("docker arguments mount the pinned library read-only and expose both langua
 
 test("adoption accepts the original library only when Docker confirms its read-only image mount", () => {
   const inspect = {
-    Config: { Labels: { "unieai.library-image": ref } },
-    HostConfig: { Mounts: [{ Type: "image", Source: ref, Target: "/opt/cac-library", ReadOnly: true }] },
-    Mounts: [{ Type: "image", Destination: "/opt/cac-library", RW: false }],
+    Config: { Labels: { "unieai.library-image": ref, "unieai.library-python-site": site } },
+    HostConfig: { Mounts: [
+      { Type: "image", Source: ref, Target: "/opt/cac-library", ReadOnly: true },
+      { Type: "image", Source: ref, Target: site + "/cac-library.pth", ReadOnly: true, ImageOptions: { Subpath: "python-library.pth" } },
+    ] },
+    Mounts: [
+      { Type: "image", Name: ref, Destination: "/opt/cac-library", RW: false },
+      { Type: "image", Name: ref, Destination: site + "/cac-library.pth", RW: false },
+    ],
   };
   assert.equal(validLibraryMount(inspect), true);
+  assert.equal(validLibraryMount({ ...inspect, Mounts: [inspect.Mounts[0]] }), false, "missing Python hook is refused");
+  assert.equal(validLibraryMount({ ...inspect, Mounts: [inspect.Mounts[0], { ...inspect.Mounts[1], RW: true }] }), false);
   assert.equal(validLibraryMount({}), true);
   assert.equal(validLibraryMount({ ...inspect, Config: {} }), false);
   assert.equal(validLibraryMount({ ...inspect, Mounts: [{ ...inspect.Mounts[0], RW: true }] }), false);
@@ -55,7 +87,7 @@ test("adoption accepts the original library only when Docker confirms its read-o
 });
 
 test("allocation prepares and mounts the library only for the standard isolated image", async (t) => {
-  const keys = ["SANDBOX_LIBRARY_IMAGE", "SANDBOX_LIBRARY_CATALOG_URL", "SANDBOX_IMAGE_ALLOWLIST"];
+  const keys = ["SANDBOX_LIBRARY_IMAGE", "SANDBOX_LIBRARY_CATALOG_URL", "SANDBOX_IMAGE_ALLOWLIST", "SANDBOX_NO_NEW_PRIVILEGES"];
   const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
   t.after(() => {
     for (const [key, value] of Object.entries(previous)) {
@@ -66,9 +98,12 @@ test("allocation prepares and mounts the library only for the standard isolated 
   process.env.SANDBOX_LIBRARY_IMAGE = ref;
   delete process.env.SANDBOX_LIBRARY_CATALOG_URL;
   process.env.SANDBOX_IMAGE_ALLOWLIST = "localhost/bench/*";
+  process.env.SANDBOX_NO_NEW_PRIVILEGES = "1";
   const calls = [];
   const dockerRunner = async (args) => {
     calls.push(args);
+    if (args[0] === "image") return JSON.stringify(args.at(-1) === ref ? lib : base);
+    if (args[0] === "run" && args.includes("python3")) return site;
     if (args[0] === "run") throw new Error("stop after docker run");
     return "";
   };
@@ -78,8 +113,8 @@ test("allocation prepares and mounts the library only for the standard isolated 
   const params = { workspaceMountPath: "/mnt/agent-fs/users/test/workspace" };
   const client = createDockerClient({ dockerRunner, workspaceMountMode: "host", hostMount, capDropAll: true });
   await assert.rejects(client.createSandbox(params), /stop after docker run/);
-  assert.ok(calls.some((args) => args[0] === "image" && args[1] === "inspect" && args[2] === ref));
-  assert.ok(calls.find((args) => args[0] === "run").includes("unieai.library-image=" + ref));
+  assert.ok(calls.some((args) => args[0] === "image" && args[1] === "inspect" && args.at(-1) === ref));
+  assert.ok(calls.find((args) => args[0] === "run" && args.includes("unieai.library-image=" + ref)).includes("unieai.library-image=" + ref));
   calls.length = 0;
   await assert.rejects(client.createSandbox({ ...params, image: "localhost/bench/custom:1" }), /stop after docker run/);
   assert.ok(!calls.some((args) => args.includes(ref) || args.includes("unieai.library-image=" + ref)));

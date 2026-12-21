@@ -9,12 +9,16 @@ export function buildInputs({ base, packages }) {
   // Same base/ABI as the deployment. Only the resulting library tree goes into
   // the published image. No builder credentials, workspace or root filesystem.
   return {
+    // Global Python uses the shared release ahead of its built-ins, but an
+    // explicitly installed user package or isolated venv keeps precedence.
+    "python-library.pth": 'import sys, sysconfig; p="/opt/cac-library/python"; d=sysconfig.get_path("purelib"); sys.path.insert(sys.path.index(d), p) if sys.prefix == sys.base_prefix and d in sys.path and p not in sys.path else None\n',
     "requirements.txt": python + "\n",
     "package.json": JSON.stringify({ private: true, dependencies: node }),
     Dockerfile: `FROM ${base} AS builder
 USER root
 COPY requirements.txt /tmp/cac-requirements.txt
 COPY package.json /out/node/package.json
+COPY python-library.pth /out/python-library.pth
 RUN mkdir -p /out/python /out/node/node_modules \\
     && if [ -s /tmp/cac-requirements.txt ] && grep -q '[^[:space:]]' /tmp/cac-requirements.txt; then \\
        python3 -m pip install --no-cache-dir --ignore-installed --target /out/python -r /tmp/cac-requirements.txt; fi
@@ -23,6 +27,7 @@ RUN if node -e 'process.exit(Object.keys(require("/out/node/package.json").depen
     else test "$(cat /out/node/package.json)" = '{"private":true,"dependencies":{}}'; fi
 RUN chmod -R a+rX /out
 FROM scratch
+LABEL unieai.library.base="${base}" unieai.library.python="${python ? "1" : "0"}"
 COPY --from=builder /out/ /
 `,
   };

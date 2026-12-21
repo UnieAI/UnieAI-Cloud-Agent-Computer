@@ -30,8 +30,16 @@ test("publication is atomic, operator-only, versioned and reversible", async (t)
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const url = `http://127.0.0.1:${server.address().port}/v1/current`;
   assert.equal((await fetch(url)).status, 503);
+  const health = url.replace("/v1/current", "/healthz");
+  assert.equal((await fetch(health)).status, 503);
   const first = await addPackage(directory, { ...options, ecosystem: "python", spec: "requests==2.32.0" }, async () => digest("a"));
   assert.equal((await (await fetch(url)).json()).image, first.image);
+  assert.equal((await (await fetch(health)).json()).release, first.id);
+  const repeat = await addPackage(directory, { ...options, ecosystem: "python", spec: "REQUESTS==2.32.0" }, async () => {
+    assert.fail("adding the active version must not rebuild or publish it");
+  });
+  assert.equal(repeat.id, first.id);
+  assert.equal((await readCatalog(directory)).releases.length, 1);
   await assert.rejects(addPackage(directory, { ...options, ecosystem: "npm", spec: "lodash@4.17.21" }, async () => { throw new Error("push failed"); }));
   assert.equal((await readCatalog(directory)).current, first.id);
   let unblock;
@@ -60,7 +68,9 @@ test("publisher produces only the installation tree and obtains the registry dig
   const inputs = buildInputs(release);
   assert.equal(inputs["requirements.txt"], "requests==2.32.0\n");
   assert.deepEqual(JSON.parse(inputs["package.json"]).dependencies, { lodash: "4.17.21" });
-  assert.match(inputs.Dockerfile, /FROM scratch\nCOPY --from=builder \/out\/ \//);
+  assert.match(inputs.Dockerfile, /FROM scratch\nLABEL unieai.library.base=/);
+  assert.match(inputs.Dockerfile, /COPY --from=builder \/out\/ \//);
+  assert.match(inputs["python-library.pth"], /sys.prefix == sys.base_prefix/);
   const actual = await publishImage(release, (_command, args) => {
     assert.ok(args.includes("--push"));
     assert.ok(args.includes(options.repository + ":version"));
