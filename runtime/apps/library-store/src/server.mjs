@@ -6,7 +6,8 @@ import { readCatalog } from "./store.mjs";
 export function createLibraryServer(directory) {
   return createServer(async (req, res) => {
     const send = (status, value) => {
-      res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+      // One tiny read per allocation: a reused connection that has just idled out fails the caller with ECONNRESET.
+      res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", connection: "close" });
       res.end(JSON.stringify(value));
     };
     if (req.method !== "GET") return send(405, { error: "read_only" });

@@ -23,6 +23,18 @@ test("library is opt-in and catalog accepts only an immutable approved image", a
   await assert.rejects(resolveLibraryImage({ ...env, SANDBOX_LIBRARY_IMAGE: ref }), { code: "library_config" });
 });
 
+test("a catalog outage reuses the last validated release, but never masks an unapproved answer", async () => {
+  const env = { SANDBOX_LIBRARY_CATALOG_URL: "http://catalog/v1/current", SANDBOX_LIBRARY_REPOSITORY: repository };
+  const lastKnown = new Map();
+  const down = async () => { throw new TypeError("fetch failed"); };
+  await assert.rejects(resolveLibraryImage(env, down, lastKnown), { code: "library_catalog_unavailable" });
+  assert.equal(await resolveLibraryImage(env, async () => Response.json({ image: ref }), lastKnown), ref);
+  assert.equal(await resolveLibraryImage(env, down, lastKnown), ref);
+  await assert.rejects(resolveLibraryImage(env, async () => Response.json({ image: "other.example.com/lib@sha256:" + "a".repeat(64) }), lastKnown), { code: "library_invalid_image" });
+  const other = { ...env, SANDBOX_LIBRARY_REPOSITORY: repository + "-other" };
+  await assert.rejects(resolveLibraryImage(other, down, lastKnown), { code: "library_catalog_unavailable" });
+});
+
 test("offline miss fails closed; parallel allocations share one host pull and one Python probe", async () => {
   const calls = [];
   let pulled = false;

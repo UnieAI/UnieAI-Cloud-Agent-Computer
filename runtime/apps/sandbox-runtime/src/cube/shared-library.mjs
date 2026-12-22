@@ -1,4 +1,5 @@
 import { SandboxError } from "../shared/error.mjs";
+import { log } from "../shared/log.mjs";
 
 export const LIBRARY_MOUNT = "/opt/cac-library";
 export const LIBRARY_LABEL = "unieai.library-image";
@@ -17,8 +18,12 @@ export function validateLibraryImage(ref, repository) {
   return ref;
 }
 
-/** Only operator configuration controls the library; callers cannot select a mount. */
-export async function resolveLibraryImage(env = process.env, fetcher = fetch) {
+/** Only operator configuration controls the library; callers cannot select a mount.
+ * `lastKnown` (one Map per runtime) keeps allocations working through a catalog
+ * outage with the release it last served; that release is digest-pinned and was
+ * validated. An answer naming an unapproved image is still refused, never masked.
+ */
+export async function resolveLibraryImage(env = process.env, fetcher = fetch, lastKnown = null) {
   const pinned = env.SANDBOX_LIBRARY_IMAGE?.trim();
   const url = env.SANDBOX_LIBRARY_CATALOG_URL?.trim();
   if (!pinned && !url) return null;
@@ -26,6 +31,7 @@ export async function resolveLibraryImage(env = process.env, fetcher = fetch) {
   if (pinned) return validateLibraryImage(pinned);
   const repository = env.SANDBOX_LIBRARY_REPOSITORY?.trim();
   if (!repository) throw new SandboxError("library_config", "SANDBOX_LIBRARY_REPOSITORY is required for a library catalog", 503);
+  const cacheKey = `${url}\0${repository}`;
   let data;
   try {
     const endpoint = new URL(url);
@@ -34,9 +40,16 @@ export async function resolveLibraryImage(env = process.env, fetcher = fetch) {
     if (!response.ok) throw new Error("Catalog unavailable");
     data = await response.json();
   } catch {
+    const previous = lastKnown?.get(cacheKey);
+    if (previous) {
+      log("warn", "shared_library.catalog_unavailable_using_last_known", { image: previous });
+      return previous;
+    }
     throw new SandboxError("library_catalog_unavailable", "Shared-library catalog is unavailable", 503);
   }
-  return validateLibraryImage(data?.image, repository);
+  const image = validateLibraryImage(data?.image, repository);
+  lastKnown?.set(cacheKey, image);
+  return image;
 }
 
 /** The builder base must be the same immutable image that will execute the packages.

@@ -1287,6 +1287,7 @@ export function createDockerClient({
   // sandboxId -> { containerId, meta, createdAt }
   const sandboxes = new Map();
   const prepareLibrary = createLibraryPreparer(dockerRunner, resolvePullPolicy);
+  const lastKnownLibrary = new Map();
 
   // Memoized one-shot probe of the daemon's storage driver. Cached because it
   // cannot change under a running daemon and createSandbox is on the hot path.
@@ -1377,7 +1378,7 @@ export function createDockerClient({
       const imageOverride = authorized?.ref ?? null;
       // Arbitrary caller-selected images may have a different ABI. Only the
       // deployment's standard image consumes its operator-managed library.
-      const libraryImage = imageOverride ? null : await resolveLibraryImage();
+      const libraryImage = imageOverride ? null : await resolveLibraryImage(process.env, fetch, lastKnownLibrary);
       if (libraryImage && (!hostMountMode || !effectiveNoNewPrivileges || !capDropAll)) {
         throw new SandboxError("library_isolation_required", "Shared libraries require an unprivileged host-mounted sandbox", 503);
       }
