@@ -5,6 +5,8 @@ import { publishImage } from "../runtime/apps/library-store/src/publish.mjs";
 const directory = process.env.CAC_LIBRARY_STATE;
 const [command, ...args] = process.argv.slice(2);
 if (!directory) throw new Error("Set CAC_LIBRARY_STATE to the operator-managed catalog directory");
+// Ctrl-C stops the build (docker gets the signal too); staying alive lets the store release its lock.
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {});
 let result;
 switch (command) {
   case "add":

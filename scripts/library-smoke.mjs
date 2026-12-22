@@ -5,14 +5,14 @@ import assert from "node:assert/strict";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { activeRelease, readCatalog } from "../runtime/apps/library-store/src/store.mjs";
 import { createLibraryServer } from "../runtime/apps/library-store/src/server.mjs";
-import { createLibraryPreparer, libraryEnvironment, libraryMountArgs, validLibraryMount } from "../runtime/apps/sandbox-runtime/src/cube/shared-library.mjs";
+import { createLibraryPreparer, libraryMountArgs, validLibraryMount } from "../runtime/apps/sandbox-runtime/src/cube/shared-library.mjs";
 import { privatePythonPackages } from "../runtime/apps/sandbox-runtime/src/env-capture/sync.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -38,12 +38,17 @@ try {
   const baseTag = `localhost:${port}/cac/base-${suffix}:test`;
   const repository = `localhost:${port}/cac/library-${suffix}`;
   imageTags.push(baseTag);
-  // Pinned public test bases, independent of the production template.
+  // Pinned public test bases, independent of the production template, with the hook every template installs.
+  await copyFile(join(root, "docker/sandbox-template/library-hook.sh"), join(directory, "library-hook.sh"));
   await writeFile(join(directory, "Dockerfile"), `FROM node@sha256:452a97b71465cc1dfb61eddf8e5f3b6f156bab7de21f37d25d8a61eaccc24844 AS node
 FROM python@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && node --version && npm --version && python3 -m pip install --no-cache-dir idna==3.9
+RUN useradd --create-home --uid 2468 user
+ENV NODE_PATH=/opt/cac-library/node/node_modules PATH=$PATH:/opt/cac-library/python/bin:/opt/cac-library/node/node_modules/.bin
+COPY library-hook.sh /tmp/library-hook.sh
+RUN sh /tmp/library-hook.sh
 `);
   const metadata = join(directory, "base.json");
   docker(["buildx", "build", "--platform", platform, "--push", "--metadata-file", metadata, "--tag", baseTag, directory], { stdio: "inherit", timeout: 300000 });
@@ -66,10 +71,10 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && node --ve
   const prepare = createLibraryPreparer(runner, () => null, { env });
   const layers = (ref) => JSON.parse(docker(["image", "inspect", "--format", "{{json .RootFS.Layers}}", ref]));
   async function allocate(image = base, isolation = ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "2468:2468"]) {
-    const library = await prepare(image);
-    const { ref } = library;
-    const id = docker(["run", "-d", "--rm", "--init", "--network", "none", "--pull", "never", ...isolation, "--memory", "256m", "--cpus", "0.5", "--pids-limit", "64",
-      ...libraryMountArgs(library), ...Object.entries(libraryEnvironment({ HOME: "/tmp" }, library.basePath)).flatMap(([k, v]) => ["-e", k + "=" + v]),
+    const ref = await prepare(image);
+    assert.ok(ref, "this sandbox must get the library");
+    const id = docker(["run", "-d", "--init", "--network", "none", "--pull", "never", ...isolation, "--memory", "256m", "--cpus", "0.5", "--pids-limit", "64",
+      ...libraryMountArgs(ref), "-e", "HOME=/tmp",
       "-v", directory + ":/wheels:ro", "--entrypoint", "sleep", image, "infinity"]);
     containers.push(id);
     assert.equal(validLibraryMount(JSON.parse(docker(["inspect", id]))[0]), true);
@@ -77,8 +82,10 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && node --ve
   }
   const run = (sandbox, command) => docker(["exec", sandbox.id, "sh", "-c", command]);
   const version = (sandbox) => run(sandbox, "python3 -c 'import idna; print(idna.__version__)'");
-  assert.equal((await fetch(url.replace("/v1/current", "/healthz"))).status, 503);
   assert.equal(await prepare(base), null, "nothing published yet: sandboxes start without the library");
+  // A dependency must not replace a package of the sandbox image behind the operator's back.
+  cli("add", "python", "requests==2.32.3");
+  assert.equal(version(await allocate()), "3.9");
   cli("add", "python", "idna==3.10", "cowsay==6.1");
   cli("add", "npm", "lodash@4.17.21", "semver@7.6.3");
   const old = activeRelease(await readCatalog(catalogDir));
@@ -128,18 +135,28 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && node --ve
   imageTags.push(nextTag, nextBase);
   docker(["pull", nextBase]);
   assert.equal(await prepare(nextBase), null);
-  await assert.rejects(createLibraryPreparer(runner, () => null, { env: { SANDBOX_LIBRARY_IMAGE: a.ref } })(nextBase), { code: "library_incompatible_base" });
+  assert.equal(await createLibraryPreparer(runner, () => null, { env: { SANDBOX_LIBRARY_IMAGE: a.ref } })(nextBase), null, "a library built for another base is never mounted");
   cli("rebase", nextBase);
   const onNext = await allocate(nextBase);
   assert.notEqual(onNext.ref, a.ref);
   assert.equal(version(onNext), "3.10");
   assert.equal((await allocate()).ref, a.ref);
-  console.log("PASS: user install, isolated virtualenv; next base served after rebase, mismatched pin refused");
+  console.log("PASS: user install, isolated virtualenv; next base served after rebase, mismatched pin not mounted");
+  // The operator removes the library from the host (disk cleanup) while sandboxes use it.
+  docker(["image", "rm", "--force", a.ref]);
+  assert.equal(version(b), "3.10");
+  docker(["restart", "--time", "1", b.id]);
+  assert.equal(version(b), "3.10");
+  assert.equal((await allocate()).ref, a.ref, "pulled again on demand");
+  await new Promise((resolve) => server.close(resolve));
+  server = null;
+  assert.equal(version(await allocate()), "3.10");
+  console.log("PASS: survives image cleanup, container restart and a catalog outage");
 } finally {
   if (server) await new Promise((resolve) => server.close(resolve));
   const testContainers = [...containers, ...(registry ? [registry] : [])];
   for (const id of testContainers) {
-    spawnSync("docker", ["stop", "--time", "1", id], { stdio: "ignore", timeout: 10000 });
+    spawnSync("docker", ["rm", "--force", "--volumes", id], { stdio: "ignore", timeout: 10000 });
   }
   try {
     const catalog = await readCatalog(catalogDir);

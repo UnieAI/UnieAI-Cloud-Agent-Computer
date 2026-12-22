@@ -11,13 +11,12 @@ export function createLibraryServer(directory) {
       res.end(JSON.stringify(value));
     };
     if (req.method !== "GET") return send(405, { error: "read_only" });
-    const url = new URL(req.url, "http://catalog");
-    if (url.pathname !== "/v1/current" && url.pathname !== "/healthz") return send(404, { error: "not_found" });
+    const url = URL.canParse(req.url, "http://catalog") ? new URL(req.url, "http://catalog") : null;
+    if (url?.pathname !== "/v1/current" && url?.pathname !== "/healthz") return send(404, { error: "not_found" });
     try {
       const catalog = await readCatalog(directory);
       if (url.pathname === "/healthz") {
-        const newest = activeRelease(catalog);
-        return newest ? send(200, { service: "library-store", release: newest.id }) : send(503, { error: "no_release" });
+        return send(200, { service: "library-store", release: activeRelease(catalog)?.id ?? null });
       }
       // ?base=<digest> (repeatable: one image has several digests) selects the release built on that sandbox base.
       const digests = url.searchParams.getAll("base");

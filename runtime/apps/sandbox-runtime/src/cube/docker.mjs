@@ -30,7 +30,7 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 import { SandboxError } from "../shared/error.mjs";
-import { createLibraryPreparer, libraryEnvironment, libraryMountArgs, validLibraryMount } from "./shared-library.mjs";
+import { createLibraryPreparer, libraryMountArgs, validLibraryMount } from "./shared-library.mjs";
 import { resolveDiskLimits, fsizeLimitBytes as fsizeBytes } from "../pool/disk-guard.mjs";
 import { log } from "../shared/log.mjs";
 import { webAccessEnabled } from "../shared/web-access.mjs";
@@ -598,7 +598,7 @@ export function buildDockerRunArgs({
       : memoryMb;
     args.push("--memory-swap", `${swap}m`);
   }
-  for (const [key, value] of Object.entries(library ? libraryEnvironment(env, library.basePath) : (env || {}))) {
+  for (const [key, value] of Object.entries(env || {})) {
     args.push("-e", `${key}=${value}`);
   }
   args.push(...extraArgs);

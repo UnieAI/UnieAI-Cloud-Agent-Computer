@@ -27,7 +27,8 @@ export function pinnedImage(repository, digest) {
 export const baseDigest = (base) => base.split("@")[1];
 
 /** `current` maps a sandbox base digest to its active release, so the library for
- * the next base can be published before that base is deployed. */
+ * the next base can be published before that base is deployed. `base` is the digest
+ * later commands work on: the first one published for, then the last rebase. */
 export async function readCatalog(directory) {
   let catalog;
   try {
@@ -40,13 +41,13 @@ export async function readCatalog(directory) {
     const active = catalog.releases.find((r) => r.id === catalog.current);
     catalog.current = active ? { [baseDigest(active.base)]: active.id } : {};
   }
+  if (!catalog.base && catalog.releases.length) catalog.base = baseDigest(catalog.releases.at(-1).base);
   return catalog;
 }
 
-/** Active release for the first of `digests` that has one; the newest base when none is asked for. */
+/** Active release for the first of `digests` that has one; the catalog's own base when none is asked for. */
 export function activeRelease(catalog, digests = null) {
-  const newest = catalog.releases.at(-1);
-  const wanted = digests ?? (newest ? [baseDigest(newest.base)] : []);
+  const wanted = digests ?? [catalog.base];
   const id = wanted.map((digest) => catalog.current[digest]).find(Boolean);
   return catalog.releases.find((r) => r.id === id) ?? null;
 }
@@ -65,7 +66,7 @@ async function exclusive(directory, action) {
   await mkdir(directory, { recursive: true });
   const lock = join(directory, ".publish-lock");
   try { await mkdir(lock); } catch (error) {
-    if (error.code === "EEXIST") throw new Error("A library publication is already in progress");
+    if (error.code === "EEXIST") throw new Error(`A library publication is already in progress. If none is running (it was killed), remove ${lock}`);
     throw error;
   }
   try { return await action(await readCatalog(directory)); }
@@ -84,11 +85,11 @@ async function release(directory, catalog, { repository, base, platform, package
   // Publish first. A failed build/push must leave the active digest untouched.
   const digest = await publish({ id, repository, base, platform, packages });
   const next = { id, image: pinnedImage(repository, digest), repository, base, platform, packages, createdAt: new Date().toISOString() };
-  await writeCatalog(directory, { current: { ...catalog.current, [baseDigest(base)]: id }, releases: [...catalog.releases, next] });
+  await writeCatalog(directory, { base: catalog.base ?? baseDigest(base), current: { ...catalog.current, [baseDigest(base)]: id }, releases: [...catalog.releases, next] });
   return next;
 }
 
-/** Repository, base and platform are needed once; later calls default to the newest base's release. */
+/** Repository, base and platform are needed once; the catalog remembers them. */
 export async function addPackages(directory, { ecosystem, specs, repository, base, platform }, publish) {
   const added = specs.map((spec) => parsePackage(ecosystem, spec));
   if (!added.length) throw new Error("Specify at least one package");
@@ -117,8 +118,12 @@ export async function rebase(directory, { base, platform }, publish) {
     const target = { repository: from.repository, base, platform: platform || from.platform };
     validateTarget(target);
     const existing = activeRelease(catalog, [baseDigest(base)]);
-    if (existing && existing.platform === target.platform && JSON.stringify(existing.packages) === JSON.stringify(from.packages)) return existing;
-    return release(directory, catalog, { ...target, packages: from.packages }, publish);
+    const next = { ...catalog, base: baseDigest(base) };
+    if (existing && existing.platform === target.platform && JSON.stringify(existing.packages) === JSON.stringify(from.packages)) {
+      await writeCatalog(directory, next);
+      return existing;
+    }
+    return release(directory, next, { ...target, packages: from.packages }, publish);
   });
 }
 

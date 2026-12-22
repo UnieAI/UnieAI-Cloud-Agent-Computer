@@ -173,30 +173,6 @@ function matchNodePM(tokens) {
   return { ecosystem: "node", tool: bin, verb };
 }
 
-const PIP_VALUE_FLAGS = new Set(["-r", "--requirement", "-c", "--constraint", "-t", "--target", "-i", "--index-url", "--extra-index-url", "-f", "--find-links", "-e", "--editable"]);
-
-/**
- * Exact versions the user asked pip for: `{ pandas: "2.2.3" }`, or null for a
- * package they removed. pip installs nothing when the shared library already
- * has that version, so the request itself is the only trace of the choice.
- * Pins inside a `-r` file are not read.
- */
-function requestedPins(tokens, { tool, verb }) {
-  const pins = {};
-  if (tool !== "pip" && !(tool === "uv" && tokens[1] === "pip")) return pins;
-  const args = tokens.slice(tokens.indexOf(verb) + 1);
-  for (let i = 0; i < args.length; i += 1) {
-    if (PIP_VALUE_FLAGS.has(args[i])) { i += 1; continue; }
-    const m = args[i].match(/^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?(?:==([0-9][A-Za-z0-9.+!_-]*))?$/);
-    if (!m) continue;
-    if (verb === "uninstall" || verb === "remove") pins[pythonName(m[1])] = null;
-    else if (m[2]) pins[pythonName(m[1])] = m[2];
-  }
-  return pins;
-}
-
-export const pythonName = (name) => name.toLowerCase().replace(/[-_.]+/g, "-");
-
 /**
  * Inspect a finished bash command and decide whether to refresh the
  * env manifest. Returns null when the command is uninteresting, or an
@@ -229,7 +205,7 @@ export function detectInstall(rawCommand) {
   const tokens = stripPrefix(rawTokens);
   if (tokens.length === 0) return null;
 
-  const found = (
+  return (
     matchPythonModulePip(tokens) ||
     matchPipDirect(tokens) ||
     matchUv(tokens) ||
@@ -238,7 +214,4 @@ export function detectInstall(rawCommand) {
     matchNodePM(tokens) ||
     null
   );
-  if (found?.ecosystem !== "python") return found;
-  const pins = requestedPins(tokens, found);
-  return Object.keys(pins).length ? { ...found, pins } : found;
 }

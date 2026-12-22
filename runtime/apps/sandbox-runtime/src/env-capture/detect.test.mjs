@@ -11,7 +11,7 @@ test("pip install — bare", () => {
 
 test("pip3 install — versioned binary", () => {
   assert.deepEqual(detectInstall("pip3 install requests==2.31.0"), {
-    ecosystem: "python", tool: "pip", verb: "install", pins: { requests: "2.31.0" }
+    ecosystem: "python", tool: "pip", verb: "install"
   });
 });
 
@@ -53,7 +53,7 @@ test("pipenv install", () => {
 
 test("pip uninstall", () => {
   assert.deepEqual(detectInstall("pip uninstall -y pandas"), {
-    ecosystem: "python", tool: "pip", verb: "uninstall", pins: { pandas: null }
+    ecosystem: "python", tool: "pip", verb: "uninstall"
   });
 });
 

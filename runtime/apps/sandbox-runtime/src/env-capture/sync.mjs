@@ -3,7 +3,7 @@
  * and reconcile it into the workspace manifest.
  *
  * Phase 1 strategy: trust the package managers' own list commands and
- * record their output, excluding the shared platform library. We do NOT try to parse the install
+ * record their output, minus the shared platform library. We do NOT try to parse the install
  * command itself (`pip install pandas==2.2.1`) because that's brittle —
  * extras (`pkg[ext]`), VCS specifiers (`git+https://...`), editable
  * installs, and `-r requirements.txt` all confuse a regex. Reading
@@ -19,7 +19,6 @@ import { log } from "../shared/log.mjs";
 import { LIBRARY_MOUNT } from "../cube/shared-library.mjs";
 import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 
-import { pythonName } from "./detect.mjs";
 import { appendCaptureLog, readManifest, writeManifest } from "./manifest.mjs";
 
 const QUERY_TIMEOUT_MS = 15_000;
@@ -64,6 +63,19 @@ async function quickExec({ backend, sandboxId, command }) {
   });
 }
 
+/** `pip list --verbose` includes each package's location. A shared-library package
+ * in a user's manifest would be reinstalled privately in every new sandbox, and
+ * would bring an older release back after the operator updates the library.
+ */
+export function privatePythonPackages(rows) {
+  return rows
+    .filter((p) => p && typeof p.name === "string" && !`${p.location ?? ""}/`.startsWith(`${LIBRARY_MOUNT}/`))
+    .map((p) => ({
+      name: String(p.name),
+      version: typeof p.version === "string" ? p.version : null
+    }));
+}
+
 /**
  * Read the live Python package list as `[{name, version}]`. Falls back
  * across pip / pip3 / python -m pip / uv pip so we work on whichever
@@ -71,31 +83,6 @@ async function quickExec({ backend, sandboxId, command }) {
  * is reachable, which signals the caller to leave manifest.python
  * alone (vs. wiping it to an empty list — that would lie about state).
  */
-// pip's verbose JSON includes the installation path. Recording a platform
-// library in a user's manifest would reinstall that release in every new
-// sandbox (or resurrect an older release after the operator updates it).
-export function privatePythonPackages(packages) {
-  return packages
-    .filter((p) => p && typeof p.name === "string" &&
-      p.location !== LIBRARY_MOUNT && !String(p.location ?? "").startsWith(LIBRARY_MOUNT + "/"))
-    .map((p) => ({
-      name: String(p.name),
-      version: typeof p.version === "string" ? p.version : null
-    }));
-}
-
-/** Add the versions a user asked for that only the shared library provides, so a
- * later library upgrade cannot silently change them: restore installs a private
- * copy once the shared version differs. A private install supersedes its pin.
- */
-export function withPinnedVersions(packages, prior = {}, requested = {}) {
-  const installed = new Set(packages.map((p) => pythonName(p.name)));
-  const pinned = Object.fromEntries(Object.entries({ ...prior, ...requested })
-    .filter(([name, version]) => version && !installed.has(name)));
-  const rows = Object.entries(pinned).map(([name, version]) => ({ name, version }));
-  return { packages: [...packages, ...rows], ...(rows.length ? { pinned } : {}) };
-}
-
 async function readPythonPackages({ backend, sandboxId }) {
   const candidates = [
     "pip list --format=json --verbose --disable-pip-version-check 2>/dev/null",
@@ -196,7 +183,7 @@ async function readRuntimeVersions({ backend, sandboxId }) {
  * we keep whatever sections succeeded and roll back the failed ones
  * to their prior manifest values.
  */
-export async function syncManifest({ backend, sandboxId, trigger, pins = {} }) {
+export async function syncManifest({ backend, sandboxId, trigger }) {
   const startedAt = Date.now();
   let prior;
   try {
@@ -224,8 +211,8 @@ export async function syncManifest({ backend, sandboxId, trigger, pins = {} }) {
   let pythonChanged = false;
   let nodeChanged = false;
   if (Array.isArray(pyPackages)) {
-    next.python = withPinnedVersions(pyPackages, prior.python.pinned, pins);
-    pythonChanged = !packageListsEqual(prior.python.packages, next.python.packages);
+    pythonChanged = !packageListsEqual(prior.python.packages, pyPackages);
+    next.python = { packages: pyPackages };
   }
   if (Array.isArray(nodePackages)) {
     nodeChanged = !packageListsEqual(prior.node.packages, nodePackages);

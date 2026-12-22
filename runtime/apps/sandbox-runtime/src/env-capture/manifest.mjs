@@ -16,8 +16,7 @@
  *       "packages": [
  *         { "name": "pandas", "version": "2.2.1" },
  *         …
- *       ],
- *       "pinned": { "idna": "3.10" }   // asked for by version, served by the shared library
+ *       ]
  *     },
  *     "node": {
  *       "packages": [
@@ -157,11 +156,6 @@ function normalizeManifest(raw) {
           version: typeof p.version === "string" ? p.version : null
         }));
     }
-  }
-  const pinned = raw?.python?.pinned;
-  if (pinned && typeof pinned === "object" && !Array.isArray(pinned)) {
-    const entries = Object.entries(pinned).filter(([, version]) => typeof version === "string");
-    if (entries.length) out.python.pinned = Object.fromEntries(entries);
   }
   if (Array.isArray(raw?.system?.apt)) {
     out.system.apt = raw.system.apt

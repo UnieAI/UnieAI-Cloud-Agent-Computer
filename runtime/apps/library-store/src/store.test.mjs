@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
+import { request } from "node:http";
 import { writeFileSync } from "node:fs";
 import { activeRelease, addPackages, parsePackage, readCatalog, rebase, rollback } from "./store.mjs";
 import { buildInputs, publishImage } from "./publish.mjs";
@@ -31,7 +32,7 @@ test("publication is atomic, operator-only, versioned and reversible", async (t)
   const url = `http://127.0.0.1:${server.address().port}/v1/current`;
   assert.equal((await fetch(url)).status, 404);
   const health = url.replace("/v1/current", "/healthz");
-  assert.equal((await fetch(health)).status, 503);
+  assert.deepEqual(await (await fetch(health)).json(), { service: "library-store", release: null });
   const first = await addPackages(directory, { ...options, ecosystem: "python", specs: ["requests==2.32.0"] }, async () => digest("a"));
   assert.equal((await (await fetch(url)).json()).image, first.image);
   assert.equal((await (await fetch(health)).json()).release, first.id);
@@ -70,7 +71,9 @@ test("publisher produces only the installation tree and obtains the registry dig
   assert.deepEqual(JSON.parse(inputs["package.json"]).dependencies, { lodash: "4.17.21" });
   assert.match(inputs.Dockerfile, /FROM scratch\nLABEL unieai.library.base=/);
   assert.equal(inputs.Dockerfile.match(/^COPY --link --from=builder \/layers\/\d+\/ \/$/gm).length, 33);
-  assert.match(inputs["python-library.pth"], /sys.prefix == sys.base_prefix/);
+  // Each ecosystem is built only when it has packages.
+  assert.ok(!buildInputs({ ...release, packages: [release.packages[1]] }).Dockerfile.includes("pip install"));
+  assert.ok(!buildInputs({ ...release, packages: [release.packages[0]] }).Dockerfile.includes("npm install"));
   const actual = await publishImage(release, (_command, args) => {
     assert.ok(args.includes("--push"));
     assert.ok(args.includes(options.repository + ":version"));
@@ -108,6 +111,10 @@ test("the next base gets its own release before rollout; both bases stay served"
   const more = await addPackages(directory, { ecosystem: "npm", specs: ["lodash@4.17.21"] }, async () => digest("d"));
   assert.equal(more.base, nextBase);
   assert.equal(more.packages.length, 3);
+  // A fix for the old base does not silently make it the default again.
+  await addPackages(directory, { base: options.base, ecosystem: "python", specs: ["six==1.17.1"] }, async () => digest("f"));
+  assert.equal(activeRelease(await readCatalog(directory)).base, nextBase);
+  await rollback(directory, old.id);
   await rollback(directory, next.id);
   assert.equal((await (await served(digest("e"))).json()).id, next.id);
   assert.equal((await (await served(digest("b"))).json()).id, old.id, "rollback touches only its own base");
@@ -118,4 +125,22 @@ test("a catalog written in the first format keeps its active release", async (t)
   t.after(() => rm(directory, { recursive: true, force: true }));
   writeFileSync(join(directory, "catalog.json"), JSON.stringify({ current: "r1", releases: [{ id: "r1", ...options, packages: [] }] }));
   assert.equal(activeRelease(await readCatalog(directory)).id, "r1");
+});
+
+test("a malformed request does not take the catalog down", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "library-store-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const server = createLibraryServer(directory);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  for (const path of ["//", "http://[", "/v1/current?base=%E0%A4%A"]) {
+    const [response] = await once(request({ port, host: "127.0.0.1", path }).end(), "response");
+    response.resume();
+    assert.equal(response.statusCode, 404, path);
+  }
+  writeFileSync(join(directory, "catalog.json"), "{ half a fi");
+  assert.equal((await fetch(`http://127.0.0.1:${port}/v1/current`)).status, 503);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 503);
 });
