@@ -24,13 +24,31 @@ export function pinnedImage(repository, digest) {
   return `${repository}@${digest}`;
 }
 
+export const baseDigest = (base) => base.split("@")[1];
+
+/** `current` maps a sandbox base digest to its active release, so the library for
+ * the next base can be published before that base is deployed. */
 export async function readCatalog(directory) {
+  let catalog;
   try {
-    return JSON.parse(await readFile(join(directory, "catalog.json"), "utf8"));
+    catalog = JSON.parse(await readFile(join(directory, "catalog.json"), "utf8"));
   } catch (error) {
-    if (error.code === "ENOENT") return { current: null, releases: [] };
+    if (error.code === "ENOENT") return { current: {}, releases: [] };
     throw error;
   }
+  if (typeof catalog.current === "string") { // first catalog format: one release for one base
+    const active = catalog.releases.find((r) => r.id === catalog.current);
+    catalog.current = active ? { [baseDigest(active.base)]: active.id } : {};
+  }
+  return catalog;
+}
+
+/** Active release for the first of `digests` that has one; the newest base when none is asked for. */
+export function activeRelease(catalog, digests = null) {
+  const newest = catalog.releases.at(-1);
+  const wanted = digests ?? (newest ? [baseDigest(newest.base)] : []);
+  const id = wanted.map((digest) => catalog.current[digest]).find(Boolean);
+  return catalog.releases.find((r) => r.id === id) ?? null;
 }
 
 async function writeCatalog(directory, catalog) {
@@ -54,36 +72,61 @@ async function exclusive(directory, action) {
   finally { await rm(lock, { recursive: true, force: true }); }
 }
 
-export async function addPackage(directory, { ecosystem, spec, repository, base, platform }, publish) {
-  const pkg = parsePackage(ecosystem, spec);
-  if (!REPO.test(repository) || !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(base) ||
-      !/^linux\/(amd64|arm64)(,linux\/(amd64|arm64))?$/.test(platform)) {
+function validateTarget({ repository, base, platform }) {
+  if (!REPO.test(repository ?? "") || !/^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/.test(base ?? "") ||
+      !/^linux\/(amd64|arm64)(,linux\/(amd64|arm64))?$/.test(platform ?? "")) {
     throw new Error("Configure repository, digest-pinned builder base and Linux platform");
   }
+}
+
+async function release(directory, catalog, { repository, base, platform, packages }, publish) {
+  const id = `${Date.now()}-${randomUUID().slice(0, 8)}`;
+  // Publish first. A failed build/push must leave the active digest untouched.
+  const digest = await publish({ id, repository, base, platform, packages });
+  const next = { id, image: pinnedImage(repository, digest), repository, base, platform, packages, createdAt: new Date().toISOString() };
+  await writeCatalog(directory, { current: { ...catalog.current, [baseDigest(base)]: id }, releases: [...catalog.releases, next] });
+  return next;
+}
+
+/** Repository, base and platform are needed once; later calls default to the newest base's release. */
+export async function addPackages(directory, { ecosystem, specs, repository, base, platform }, publish) {
+  const added = specs.map((spec) => parsePackage(ecosystem, spec));
+  if (!added.length) throw new Error("Specify at least one package");
   return exclusive(directory, async (catalog) => {
-    const active = catalog.releases.find((r) => r.id === catalog.current);
-    if (active && (active.repository !== repository || active.base !== base || active.platform !== platform)) {
-      throw new Error("Use a separate catalog directory for a different base, platform, or repository");
+    const active = base ? activeRelease(catalog, [baseDigest(base)]) : activeRelease(catalog);
+    if (!active && catalog.releases.length) throw new Error("No library for this base yet: run rebase first");
+    const target = { repository: repository || active?.repository, base: base || active?.base, platform: platform || active?.platform || "linux/amd64" };
+    validateTarget(target);
+    if (active && (active.repository !== target.repository || active.platform !== target.platform)) {
+      throw new Error("Use a separate catalog directory for a different platform or repository");
     }
-    const existing = active?.packages.find((p) => p.ecosystem === pkg.ecosystem && p.name === pkg.name);
-    if (existing?.version === pkg.version) return active;
-    const packages = (active?.packages ?? []).filter((p) => !(p.ecosystem === pkg.ecosystem && p.name === pkg.name));
-    packages.push(pkg);
-    packages.sort((a, b) => a.ecosystem.localeCompare(b.ecosystem) || a.name.localeCompare(b.name));
-    const id = `${Date.now()}-${randomUUID().slice(0, 8)}`;
-    // Publish first. A failed build/push must leave the active digest untouched.
-    const digest = await publish({ id, repository, base, platform, packages });
-    const release = { id, image: pinnedImage(repository, digest), repository, base, platform, packages, createdAt: new Date().toISOString() };
-    await writeCatalog(directory, { current: id, releases: [...catalog.releases, release] });
-    return release;
+    const key = (p) => `${p.ecosystem}/${p.name}`;
+    const packages = new Map((active?.packages ?? []).map((p) => [key(p), p]));
+    if (added.every((p) => packages.get(key(p))?.version === p.version)) return active;
+    for (const p of added) packages.set(key(p), p);
+    const sorted = [...packages.values()].sort((a, b) => a.ecosystem.localeCompare(b.ecosystem) || a.name.localeCompare(b.name));
+    return release(directory, catalog, { ...target, packages: sorted }, publish);
+  });
+}
+
+/** Republish the whole current package set for another sandbox base. The old base keeps its own release. */
+export async function rebase(directory, { base, platform }, publish) {
+  return exclusive(directory, async (catalog) => {
+    const from = activeRelease(catalog);
+    if (!from) throw new Error("Nothing to rebase: add a package first");
+    const target = { repository: from.repository, base, platform: platform || from.platform };
+    validateTarget(target);
+    const existing = activeRelease(catalog, [baseDigest(base)]);
+    if (existing && existing.platform === target.platform && JSON.stringify(existing.packages) === JSON.stringify(from.packages)) return existing;
+    return release(directory, catalog, { ...target, packages: from.packages }, publish);
   });
 }
 
 export async function rollback(directory, id) {
   return exclusive(directory, async (catalog) => {
-    const release = catalog.releases.find((r) => r.id === id);
-    if (!release) throw new Error("Unknown library release");
-    await writeCatalog(directory, { ...catalog, current: release.id });
-    return release;
+    const target = catalog.releases.find((r) => r.id === id);
+    if (!target) throw new Error("Unknown library release");
+    await writeCatalog(directory, { ...catalog, current: { ...catalog.current, [baseDigest(target.base)]: target.id } });
+    return target;
   });
 }

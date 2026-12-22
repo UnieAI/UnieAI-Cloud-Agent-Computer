@@ -74,6 +74,9 @@ function schedule(sandboxId, payload) {
   if (existing?.timer) {
     clearTimeout(existing.timer);
   }
+  // Coalesced installs share one sync; keep every version they asked for.
+  const pins = { ...existing?.lastDetection?.pins, ...payload.detection.pins };
+  payload = { ...payload, detection: { ...payload.detection, pins } };
   const timer = setTimeout(() => {
     pending.delete(sandboxId);
     void runSync(sandboxId, payload);
@@ -91,6 +94,7 @@ async function runSync(sandboxId, payload) {
     await syncManifest({
       backend,
       sandboxId,
+      pins: payload.detection.pins,
       trigger: {
         ecosystem: payload.detection.ecosystem,
         tool: payload.detection.tool,

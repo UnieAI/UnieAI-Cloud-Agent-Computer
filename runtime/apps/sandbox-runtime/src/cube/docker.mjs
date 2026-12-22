@@ -30,7 +30,7 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 import { SandboxError } from "../shared/error.mjs";
-import { createLibraryPreparer, libraryEnvironment, libraryMountArgs, resolveLibraryImage, validLibraryMount } from "./shared-library.mjs";
+import { createLibraryPreparer, libraryEnvironment, libraryMountArgs, validLibraryMount } from "./shared-library.mjs";
 import { resolveDiskLimits, fsizeLimitBytes as fsizeBytes } from "../pool/disk-guard.mjs";
 import { log } from "../shared/log.mjs";
 import { webAccessEnabled } from "../shared/web-access.mjs";
@@ -476,8 +476,7 @@ export function buildDockerRunArgs({
   // Host-mount mode: bind mounts to attach, and the entrypoint/command that
   // replace the image's mounting entrypoint. Absent → unchanged behaviour.
   binds = [],
-  libraryImage = null,
-  libraryPythonSite = null,
+  library = null,
   entrypoint = null,
   command = [],
   // The guest only needs FUSE when it mounts its own workspace.
@@ -584,7 +583,7 @@ export function buildDockerRunArgs({
   // 不需要有這個群組。docker exec（bash 工具、終端機、快照）沿用容器的附加群組。
   for (const gid of groupAdd) args.push("--group-add", String(gid));
   for (const bind of binds) args.push("-v", bind);
-  if (libraryImage) args.push(...libraryMountArgs(libraryImage, libraryPythonSite));
+  if (library) args.push(...libraryMountArgs(library));
   if (entrypoint) args.push("--entrypoint", entrypoint);
   if (cpus) args.push("--cpus", String(cpus));
   if (memoryMb) {
@@ -599,7 +598,7 @@ export function buildDockerRunArgs({
       : memoryMb;
     args.push("--memory-swap", `${swap}m`);
   }
-  for (const [key, value] of Object.entries(libraryImage ? libraryEnvironment(env) : (env || {}))) {
+  for (const [key, value] of Object.entries(library ? libraryEnvironment(env, library.basePath) : (env || {}))) {
     args.push("-e", `${key}=${value}`);
   }
   args.push(...extraArgs);
@@ -1287,7 +1286,6 @@ export function createDockerClient({
   // sandboxId -> { containerId, meta, createdAt }
   const sandboxes = new Map();
   const prepareLibrary = createLibraryPreparer(dockerRunner, resolvePullPolicy);
-  const lastKnownLibrary = new Map();
 
   // Memoized one-shot probe of the daemon's storage driver. Cached because it
   // cannot change under a running daemon and createSandbox is on the hot path.
@@ -1378,11 +1376,10 @@ export function createDockerClient({
       const imageOverride = authorized?.ref ?? null;
       // Arbitrary caller-selected images may have a different ABI. Only the
       // deployment's standard image consumes its operator-managed library.
-      const libraryImage = imageOverride ? null : await resolveLibraryImage(process.env, fetch, lastKnownLibrary);
-      if (libraryImage && (!hostMountMode || !effectiveNoNewPrivileges || !capDropAll)) {
-        throw new SandboxError("library_isolation_required", "Shared libraries require an unprivileged host-mounted sandbox", 503);
-      }
-      const libraryPythonSite = await prepareLibrary(libraryImage, image);
+      // No isolation requirement: docker gives every container its own writable
+      // layer over an image mount, so even an in-guest sandbox (SYS_ADMIN) that
+      // remounts it read-write changes only its own view (scripts/library-smoke.mjs in CAC).
+      const library = imageOverride ? null : await prepareLibrary(image);
       const { bucket, subpath } = resolveWorkspaceLocation({
         workspaceMountPath, workspaceMode, workspaceOwner,
       });
@@ -1473,8 +1470,7 @@ export function createDockerClient({
 
       const runArgs = buildDockerRunArgs({
         image: imageOverride || image,
-        libraryImage,
-        libraryPythonSite,
+        library,
         env: containerEnv,
         network,
         networkPolicy,

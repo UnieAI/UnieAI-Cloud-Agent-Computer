@@ -1,6 +1,6 @@
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
-import { readCatalog } from "./store.mjs";
+import { activeRelease, readCatalog } from "./store.mjs";
 
 /** Read-only catalog microservice. Operators publish via CLI, never through guests. */
 export function createLibraryServer(directory) {
@@ -11,12 +11,20 @@ export function createLibraryServer(directory) {
       res.end(JSON.stringify(value));
     };
     if (req.method !== "GET") return send(405, { error: "read_only" });
-    if (req.url !== "/v1/current" && req.url !== "/healthz") return send(404, { error: "not_found" });
+    const url = new URL(req.url, "http://catalog");
+    if (url.pathname !== "/v1/current" && url.pathname !== "/healthz") return send(404, { error: "not_found" });
     try {
       const catalog = await readCatalog(directory);
-      const active = catalog.releases.find((r) => r.id === catalog.current);
-      if (!active) return send(503, { error: "no_release" });
-      return req.url === "/healthz" ? send(200, { service: "library-store", release: active.id }) : send(200, { image: active.image, id: active.id });
+      if (url.pathname === "/healthz") {
+        const newest = activeRelease(catalog);
+        return newest ? send(200, { service: "library-store", release: newest.id }) : send(503, { error: "no_release" });
+      }
+      // ?base=<digest> (repeatable: one image has several digests) selects the release built on that sandbox base.
+      const digests = url.searchParams.getAll("base");
+      const active = activeRelease(catalog, digests.length ? digests : null);
+      // 404 = the catalog answered and there is none; 503 = it could not answer.
+      if (!active) return send(404, { error: "no_release" });
+      return send(200, { image: active.image, id: active.id });
     } catch {
       return send(503, { error: "catalog_unavailable" });
     }

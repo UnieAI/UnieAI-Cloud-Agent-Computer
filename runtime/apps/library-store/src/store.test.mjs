@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { writeFileSync } from "node:fs";
-import { addPackage, parsePackage, readCatalog, rollback } from "./store.mjs";
+import { activeRelease, addPackages, parsePackage, readCatalog, rebase, rollback } from "./store.mjs";
 import { buildInputs, publishImage } from "./publish.mjs";
 import { createLibraryServer } from "./server.mjs";
 
@@ -29,31 +29,31 @@ test("publication is atomic, operator-only, versioned and reversible", async (t)
   await once(server, "listening");
   t.after(() => new Promise((resolve) => server.close(resolve)));
   const url = `http://127.0.0.1:${server.address().port}/v1/current`;
-  assert.equal((await fetch(url)).status, 503);
+  assert.equal((await fetch(url)).status, 404);
   const health = url.replace("/v1/current", "/healthz");
   assert.equal((await fetch(health)).status, 503);
-  const first = await addPackage(directory, { ...options, ecosystem: "python", spec: "requests==2.32.0" }, async () => digest("a"));
+  const first = await addPackages(directory, { ...options, ecosystem: "python", specs: ["requests==2.32.0"] }, async () => digest("a"));
   assert.equal((await (await fetch(url)).json()).image, first.image);
   assert.equal((await (await fetch(health)).json()).release, first.id);
-  const repeat = await addPackage(directory, { ...options, ecosystem: "python", spec: "REQUESTS==2.32.0" }, async () => {
+  const repeat = await addPackages(directory, { ...options, ecosystem: "python", specs: ["REQUESTS==2.32.0"] }, async () => {
     assert.fail("adding the active version must not rebuild or publish it");
   });
   assert.equal(repeat.id, first.id);
   assert.equal((await readCatalog(directory)).releases.length, 1);
-  await assert.rejects(addPackage(directory, { ...options, ecosystem: "npm", spec: "lodash@4.17.21" }, async () => { throw new Error("push failed"); }));
-  assert.equal((await readCatalog(directory)).current, first.id);
+  await assert.rejects(addPackages(directory, { ...options, ecosystem: "npm", specs: ["lodash@4.17.21"] }, async () => { throw new Error("push failed"); }));
+  assert.equal(activeRelease(await readCatalog(directory)).id, first.id);
   let unblock;
   const blocked = new Promise((resolve) => { unblock = resolve; });
   let started;
   const entry = new Promise((resolve) => { started = resolve; });
-  const secondPromise = addPackage(directory, { ...options, ecosystem: "npm", spec: "lodash@4.17.21" }, async (release) => {
+  const secondPromise = addPackages(directory, { ...options, ecosystem: "npm", specs: ["lodash@4.17.21"] }, async (release) => {
     assert.equal(release.packages.length, 2);
     started();
     await blocked;
     return digest("c");
   });
   await entry;
-  await assert.rejects(addPackage(directory, { ...options, ecosystem: "python", spec: "numpy==2.4.6" }, async () => digest("d")), /already in progress/);
+  await assert.rejects(addPackages(directory, { ...options, ecosystem: "python", specs: ["numpy==2.4.6"] }, async () => digest("d")), /already in progress/);
   unblock();
   const second = await secondPromise;
   assert.equal((await (await fetch(url)).json()).image, second.image);
@@ -69,7 +69,7 @@ test("publisher produces only the installation tree and obtains the registry dig
   assert.equal(inputs["requirements.txt"], "requests==2.32.0\n");
   assert.deepEqual(JSON.parse(inputs["package.json"]).dependencies, { lodash: "4.17.21" });
   assert.match(inputs.Dockerfile, /FROM scratch\nLABEL unieai.library.base=/);
-  assert.match(inputs.Dockerfile, /COPY --from=builder \/out\/ \//);
+  assert.equal(inputs.Dockerfile.match(/^COPY --link --from=builder \/layers\/\d+\/ \/$/gm).length, 33);
   assert.match(inputs["python-library.pth"], /sys.prefix == sys.base_prefix/);
   const actual = await publishImage(release, (_command, args) => {
     assert.ok(args.includes("--push"));
@@ -79,4 +79,43 @@ test("publisher produces only the installation tree and obtains the registry dig
     writeFileSync(file, JSON.stringify({ "containerimage.digest": digest("a") }));
   });
   assert.equal(actual, digest("a"));
+});
+
+test("the next base gets its own release before rollout; both bases stay served", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "library-store-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const server = createLibraryServer(directory);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const served = (...digests) => fetch(`http://127.0.0.1:${server.address().port}/v1/current?` + digests.map((d) => "base=" + d).join("&"));
+  const nextBase = "registry.example.com/cac/sandbox@" + digest("e");
+  await assert.rejects(rebase(directory, { base: nextBase }, async () => digest("a")), /Nothing to rebase/);
+  const old = await addPackages(directory, { ...options, ecosystem: "python", specs: ["idna==3.10", "six==1.17.0"] }, async () => digest("a"));
+  assert.equal(old.packages.length, 2);
+  await assert.rejects(addPackages(directory, { ...options, base: nextBase, ecosystem: "python", specs: ["idna==3.10"] }, async () => digest("b")), /rebase/);
+  const next = await rebase(directory, { base: nextBase }, async (release) => {
+    assert.deepEqual(release.packages, old.packages);
+    return digest("c");
+  });
+  assert.equal((await rebase(directory, { base: nextBase }, async () => assert.fail("already published"))).id, next.id);
+  assert.equal((await (await served(digest("b"))).json()).id, old.id);
+  assert.equal((await (await served(digest("9"), digest("e"))).json()).id, next.id);
+  const missing = await served(digest("9"));
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).error, "no_release");
+  // Repository, base and platform are remembered after the first publication.
+  const more = await addPackages(directory, { ecosystem: "npm", specs: ["lodash@4.17.21"] }, async () => digest("d"));
+  assert.equal(more.base, nextBase);
+  assert.equal(more.packages.length, 3);
+  await rollback(directory, next.id);
+  assert.equal((await (await served(digest("e"))).json()).id, next.id);
+  assert.equal((await (await served(digest("b"))).json()).id, old.id, "rollback touches only its own base");
+});
+
+test("a catalog written in the first format keeps its active release", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "library-store-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  writeFileSync(join(directory, "catalog.json"), JSON.stringify({ current: "r1", releases: [{ id: "r1", ...options, packages: [] }] }));
+  assert.equal(activeRelease(await readCatalog(directory)).id, "r1");
 });

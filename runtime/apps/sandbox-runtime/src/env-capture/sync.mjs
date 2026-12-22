@@ -19,6 +19,7 @@ import { log } from "../shared/log.mjs";
 import { LIBRARY_MOUNT } from "../cube/shared-library.mjs";
 import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 
+import { pythonName } from "./detect.mjs";
 import { appendCaptureLog, readManifest, writeManifest } from "./manifest.mjs";
 
 const QUERY_TIMEOUT_MS = 15_000;
@@ -81,6 +82,18 @@ export function privatePythonPackages(packages) {
       name: String(p.name),
       version: typeof p.version === "string" ? p.version : null
     }));
+}
+
+/** Add the versions a user asked for that only the shared library provides, so a
+ * later library upgrade cannot silently change them: restore installs a private
+ * copy once the shared version differs. A private install supersedes its pin.
+ */
+export function withPinnedVersions(packages, prior = {}, requested = {}) {
+  const installed = new Set(packages.map((p) => pythonName(p.name)));
+  const pinned = Object.fromEntries(Object.entries({ ...prior, ...requested })
+    .filter(([name, version]) => version && !installed.has(name)));
+  const rows = Object.entries(pinned).map(([name, version]) => ({ name, version }));
+  return { packages: [...packages, ...rows], ...(rows.length ? { pinned } : {}) };
 }
 
 async function readPythonPackages({ backend, sandboxId }) {
@@ -183,7 +196,7 @@ async function readRuntimeVersions({ backend, sandboxId }) {
  * we keep whatever sections succeeded and roll back the failed ones
  * to their prior manifest values.
  */
-export async function syncManifest({ backend, sandboxId, trigger }) {
+export async function syncManifest({ backend, sandboxId, trigger, pins = {} }) {
   const startedAt = Date.now();
   let prior;
   try {
@@ -211,8 +224,8 @@ export async function syncManifest({ backend, sandboxId, trigger }) {
   let pythonChanged = false;
   let nodeChanged = false;
   if (Array.isArray(pyPackages)) {
-    pythonChanged = !packageListsEqual(prior.python.packages, pyPackages);
-    next.python = { packages: pyPackages };
+    next.python = withPinnedVersions(pyPackages, prior.python.pinned, pins);
+    pythonChanged = !packageListsEqual(prior.python.packages, next.python.packages);
   }
   if (Array.isArray(nodePackages)) {
     nodeChanged = !packageListsEqual(prior.node.packages, nodePackages);
