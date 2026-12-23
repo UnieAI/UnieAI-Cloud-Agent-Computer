@@ -76,7 +76,7 @@ test("manifestHash — updatedAt does not affect hash", () => {
 import { restoreFromManifest } from "./restore.mjs";
 import { EventEmitter } from "node:events";
 
-const MANIFEST = { version: 1, python: { packages: [{ name: "a", version: "1" }, { name: "b", version: "2" }] }, node: { packages: [{ name: "c", version: "3" }] } };
+const MANIFEST = { version: 2, python: { packages: [{ name: "a", version: "1" }, { name: "b", version: "2" }] }, node: { packages: [{ name: "c", version: "3" }] } };
 
 function fakeBackend({ failInstall }) {
   const commands = [];

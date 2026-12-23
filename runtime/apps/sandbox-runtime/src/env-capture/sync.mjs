@@ -18,7 +18,10 @@
 import { log } from "../shared/log.mjs";
 import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 
-import { appendCaptureLog, readManifest, writeManifest } from "./manifest.mjs";
+import { appendCaptureLog, readManifestForUpdate, writeManifest } from "./manifest.mjs";
+import {
+  applyChanges, readBaseline, readPythonState, withoutImagePackages, writeBaseline
+} from "./user-packages.mjs";
 
 const QUERY_TIMEOUT_MS = 15_000;
 
@@ -176,34 +179,38 @@ async function readRuntimeVersions({ backend, sandboxId }) {
  */
 export async function syncManifest({ backend, sandboxId, trigger }) {
   const startedAt = Date.now();
-  let prior;
-  try {
-    prior = await readManifest({ backend, sandboxId });
-  } catch (err) {
-    log("warn", "env_capture.sync_aborted_read", {
-      sandboxId,
-      message: err?.message || String(err)
-    });
-    return;
-  }
-  const next = { ...prior };
+  const run = (command) => quickExec({ backend, sandboxId, command });
 
   // Run all probes in parallel — each one is a separate exec inside the
   // sandbox, no shared state between them.
-  const [versions, pyPackages, nodePackages] = await Promise.all([
+  const [versions, python, nodePackages, baseline] = await Promise.all([
     readRuntimeVersions({ backend, sandboxId }).catch(() => null),
-    readPythonPackages({ backend, sandboxId }).catch(() => null),
-    readNodePackages({ backend, sandboxId }).catch(() => null)
+    readPythonState({ run, listAll: () => readPythonPackages({ backend, sandboxId }) }).catch(() => null),
+    readNodePackages({ backend, sandboxId }).catch(() => null),
+    readBaseline(run)
   ]);
+
+  // Read last, right before the write: other sandboxes of this user share the file.
+  const prior = await readManifestForUpdate({ run });
+  if (!prior) {
+    log("warn", "env_capture.sync_aborted_read", { sandboxId });
+    return;
+  }
+  const next = { ...prior };
 
   if (versions) {
     next.runtime = { ...next.runtime, ...versions };
   }
   let pythonChanged = false;
   let nodeChanged = false;
-  if (Array.isArray(pyPackages)) {
-    pythonChanged = !packageListsEqual(prior.python.packages, pyPackages);
-    next.python = { packages: pyPackages };
+  if (python) {
+    const saved = prior.version === 1 && python.scoped
+      ? withoutImagePackages(prior.python.packages, python.image)
+      : prior.python.packages;
+    const packages = applyChanges(saved, baseline, python.packages);
+    pythonChanged = !packageListsEqual(prior.python.packages, packages);
+    next.python = { packages };
+    next.version = python.scoped ? 2 : 1;
   }
   if (Array.isArray(nodePackages)) {
     nodeChanged = !packageListsEqual(prior.node.packages, nodePackages);
@@ -211,7 +218,8 @@ export async function syncManifest({ backend, sandboxId, trigger }) {
   }
 
   try {
-    await writeManifest({ backend, sandboxId, manifest: next });
+    await writeManifest({ backend, sandboxId, manifest: next, run });
+    if (python) await writeBaseline(run, python.packages);
   } catch (err) {
     log("warn", "env_capture.sync_write_failed", {
       sandboxId,
@@ -255,3 +263,5 @@ function packageListsEqual(a, b) {
   }
   return true;
 }
+
+export { readPythonPackages };

@@ -209,6 +209,7 @@ a separate change, not something to do on the side.
 | With the dynamic CPU switch on, the tuner could lend a sandbox 2 × its base, past its caller's `per_sandbox.cpus` | The tuner takes a per-sandbox ceiling (`cpuCeilingFor`, from the namespace, so adopted sandboxes keep it) | `pool/cpu-tuner.test.mjs` |
 | `node --test <directory>` on Node 24 answered "Cannot find module": Node 24 takes files or globs, not a directory | Pass the files, or a quoted glob (`'…/cube/*.test.mjs'`) | this file |
 | The 2026-12-08 sync: both sides had added a `user` parameter to `buildDockerRunArgs` (CAC: the s3 mount uid; copilot-v2: an image override's user), each with its own `--user` push. The parameter conflicted, the two pushes merged silently, and docker takes the last flag | After a sync, every flag the merged `buildDockerRunArgs` pushes is pushed once; with the s3 driver the mount uid wins | `cube/host-mount-s3.test.mjs` ("one --user …") |
+| "Already restored" was recorded in /workspace, which outlives the container, while pip installs into `~/.local`, which does not: personal Python packages came back in the next sandbox only. Unit tests with one sandbox stayed green | State about a container lives in the container. `backend.writeFile` maps every path under /workspace, so write such state with a shell command. Test a series of three or more sandboxes | `env-capture/every-sandbox.test.mjs` |
 
 ## Working on the shared machine
 
