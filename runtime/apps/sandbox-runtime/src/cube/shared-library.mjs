@@ -90,9 +90,11 @@ export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.
       await dockerRunner(["run", "--rm", "--pull", "never", "--network", "none", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "65534:65534",
         "--memory", "64m", "--cpus", "0.5", "--pids-limit", "16", ...libraryMountArgs(ref),
-        "--entrypoint", "/bin/sh", base.Id, "-c", `test -d ${LIBRARY_MOUNT}/python`], { timeoutMs: 15000 });
-    } catch {
-      throw new SandboxError("library_mount_unsupported", "This Docker host cannot mount the shared library (Docker 28 or newer is required)", 503);
+        "--entrypoint", "/bin/sh", base.Id, "-c", `test -d ${LIBRARY_MOUNT}/python`], { timeoutMs: 5 * 60_000 });
+    } catch (error) {
+      // The first container of a new sandbox image can take docker a long time to unpack;
+      // `waitMs` bounds what a user waits, so a slow host is not mistaken for an old one.
+      throw new SandboxError("library_mount_failed", `This Docker host did not mount the shared library (Docker 28 or newer is required): ${String(error?.details?.stderr || error?.message).slice(0, 300)}`, 503);
     }
     ready.set(base.Id, ref);
     return ref;

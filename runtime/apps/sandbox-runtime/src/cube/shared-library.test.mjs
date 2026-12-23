@@ -108,6 +108,19 @@ test("a slow pull delays nobody: the previous release is used until the new one 
   assert.equal(docker.count("pull"), 1);
 });
 
+test("the first container of a large new image is slow: the check is not cut short, the next sandbox gets the library", async () => {
+  let unpacked, limit;
+  const docker = host({ images: [ref], mount: () => new Promise((resolve) => { unpacked = resolve; }) });
+  const runner = (args, options) => { if (args[0] === "run") limit = options.timeoutMs; return docker.runner(args); };
+  const prepare = createLibraryPreparer(runner, () => null, { env: { SANDBOX_LIBRARY_IMAGE: ref }, waitMs: 20 });
+  assert.equal(await prepare(baseImage), null);
+  assert.ok(limit >= 60_000, `mount check limited to ${limit} ms`);
+  unpacked("");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await prepare(baseImage), ref);
+  assert.equal(docker.count("run"), 1);
+});
+
 test("library base and architecture must match the running sandbox image", () => {
   validateLibraryCompatibility(lib, base);
   validateLibraryCompatibility(lib, { ...base, Id: baseRef.split("@")[1], RepoDigests: [] });
