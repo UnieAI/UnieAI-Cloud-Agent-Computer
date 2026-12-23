@@ -20,14 +20,19 @@
 
 const BASELINE = '"$HOME/.local/.unieai-env-baseline.json"';
 
+/** Where the operator's shared library is mounted; its packages are nobody's own. */
+const SHARED_LIBRARY = "/opt/cac-library/";
+
+// ONE pip call: it takes seconds on one CPU, and a sandbox closed before the capture
+// ends loses the install. `--verbose` adds each package's location.
 // Exit 3 = no pip here. `mixed` = this user can write the image's own site-packages
 // (an image that runs as root): pip installs there, next to the image's packages, so
 // location does not tell the two apart.
-const LIST_OWN = `
+const LIST = `
 if command -v pip >/dev/null 2>&1; then P=pip; elif command -v pip3 >/dev/null 2>&1; then P=pip3; elif python3 -m pip --version >/dev/null 2>&1; then P="python3 -m pip"; else exit 3; fi
-own=$($P list --user --format=json --disable-pip-version-check 2>/dev/null) || exit 4
-mixed=$(python3 -c 'import os,sysconfig; print("true" if os.access(sysconfig.get_path("purelib"), os.W_OK) else "false")') || exit 4
-printf '{"own":%s,"mixed":%s}' "$own" "$mixed"`;
+rows=$($P list --verbose --format=json --disable-pip-version-check 2>/dev/null) || exit 4
+site=$(python3 -c 'import json,os,site,sysconfig; print(json.dumps({"userBase": site.getuserbase(), "mixed": os.access(sysconfig.get_path("purelib"), os.W_OK)}))') || exit 4
+printf '{"rows":%s,"site":%s}' "$rows" "$site"`;
 
 /** pip treats PyYAML, pyyaml and py_yaml style spellings as one name (PEP 503). */
 const key = (p) => p.name.toLowerCase().replace(/[-_.]+/g, "-");
@@ -42,21 +47,27 @@ const key = (p) => p.name.toLowerCase().replace(/[-_.]+/g, "-");
  * `run(command)` → `{ ok, stdout, code }`; `listAll()` → the full list or null.
  */
 export async function readPythonState({ run, listAll }) {
-  const [all, res] = await Promise.all([listAll(), run(LIST_OWN)]);
-  if (!Array.isArray(all)) return null;
-  const whole = { packages: all, scoped: false, image: new Set(all.map(key)) };
-  if (res.code === 3) return whole;
+  const whole = (packages) => ({ packages, scoped: false, image: new Set(packages.map(key)) });
+  const res = await run(LIST);
+  if (res.code === 3) { // no pip: the list may still come from another tool (uv)
+    const all = await listAll();
+    return Array.isArray(all) ? whole(all) : null;
+  }
   if (!res.ok) return null;
   let parsed;
   try { parsed = JSON.parse(res.stdout); } catch { return null; }
-  if (!Array.isArray(parsed?.own)) return null;
-  if (parsed.mixed) return whole;
-  const packages = parsed.own
-    // An editable install points at source code, not at a release pip could download.
-    .filter((p) => p && typeof p.name === "string" && !p.editable_project_location)
-    .map((p) => ({ name: p.name, version: typeof p.version === "string" ? p.version : null }));
-  const own = new Set(parsed.own.filter((p) => typeof p?.name === "string").map(key));
-  return { packages, scoped: true, image: new Set(all.map(key).filter((k) => !own.has(k))) };
+  if (!Array.isArray(parsed?.rows) || !parsed.site?.userBase) return null;
+  const rows = parsed.rows.filter((p) => typeof p?.name === "string" && !`${p.location ?? ""}/`.startsWith(SHARED_LIBRARY));
+  const plain = (list) => list.map((p) => ({ name: p.name, version: typeof p.version === "string" ? p.version : null }));
+  if (parsed.site.mixed) return whole(plain(rows));
+  // An editable install points at source code, not at a release pip could download:
+  // it is the user's, but there is nothing to record.
+  const mine = (p) => p.editable_project_location || `${p.location ?? ""}/`.startsWith(`${parsed.site.userBase}/`);
+  return {
+    packages: plain(rows.filter((p) => mine(p) && !p.editable_project_location)),
+    scoped: true,
+    image: new Set(rows.filter((p) => !mine(p)).map(key))
+  };
 }
 
 /**

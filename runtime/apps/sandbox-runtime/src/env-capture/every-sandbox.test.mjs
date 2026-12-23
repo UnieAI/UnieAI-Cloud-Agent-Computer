@@ -18,7 +18,7 @@ const save = (python, version) => JSON.stringify({ version, python: { packages: 
 /** A user's world: one workspace, and as many containers as you open. */
 function world({ image = {}, gone = [], writableSite = false } = {}) {
   const files = new Map();
-  const w = { files, image, gone, down: false, unreadable: false };
+  const w = { files, image, gone, shared: {}, pipLists: 0, down: false, unreadable: false };
   w.saved = () => Object.fromEntries(JSON.parse(files.get(MANIFEST_PATH)).python.packages.map((p) => [p.name, p.version]));
   w.open = async () => {
     const user = {}, home = new Map(), installs = [];
@@ -33,7 +33,13 @@ function world({ image = {}, gone = [], writableSite = false } = {}) {
     const answer = (c) => {
       let m;
       if (/pip install/.test(c)) { const specs = [...c.matchAll(/'([^']+)'/g)].map((x) => x[1]); installs.push(specs); return pip(specs); }
-      if (c.includes("--user --format=json")) return [0, JSON.stringify({ own: writableSite ? [] : rows(user), mixed: writableSite })];
+      if (c.includes("userBase")) {
+        w.pipLists += 1;
+        const at = (o, location) => rows(o).map((p) => ({ ...p, location, installer: "pip" }));
+        const own = at(user, writableSite ? "/usr/lib/site-packages" : "/home/u/.local/lib/python3.12/site-packages");
+        const shipped = at(w.image, "/usr/lib/site-packages").filter((p) => !(p.name in user));
+        return [0, JSON.stringify({ rows: [...own, ...shipped, ...at(w.shared, "/opt/cac-library/python")], site: { userBase: "/home/u/.local", mixed: writableSite } })];
+      }
       if (/pip list/.test(c)) return [0, JSON.stringify(rows(all()))];
       if (/^command -v/.test(c)) return [0, "/usr/bin/pip"];
       if ((m = /printf %s '([^']+)' \| base64 -d > (.+)$/.exec(c))) { home.set(m[2], Buffer.from(m[1], "base64").toString()); return [0, ""]; }
@@ -173,4 +179,15 @@ test("names compare the way pip does; no baseline means nothing is removed", () 
   assert.deepEqual(withoutImagePackages(rows({ "typing-extensions": "4.1" }), new Set(["typing-extensions"])), []);
   assert.deepEqual(applyChanges(rows({ Zope_Interface: "1" }), null, rows({ "zope.interface": "2" })), rows({ "zope.interface": "2" }));
   assert.deepEqual(applyChanges(rows({ six: "1" }), null, []), rows({ six: "1" }));
+});
+
+test("one capture asks pip once, and the operator's shared packages are nobody's own", async () => {
+  for (const writableSite of [false, true]) {
+    const w = world({ image: { pip: "24.0" }, writableSite });
+    w.shared = { polars: "1.16.0" };
+    const box = await w.open();
+    await box.install({ six: "1.16.0" });
+    assert.equal(w.pipLists, 1);
+    assert.deepEqual(w.saved(), writableSite ? { six: "1.16.0", pip: "24.0" } : { six: "1.16.0" });
+  }
 });
