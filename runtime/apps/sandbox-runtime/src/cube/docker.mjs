@@ -30,6 +30,7 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 import { SandboxError } from "../shared/error.mjs";
+import { createLibraryPreparer, libraryMountArgs, validLibraryMount } from "./shared-library.mjs";
 import { resolveDiskLimits, fsizeLimitBytes as fsizeBytes } from "../pool/disk-guard.mjs";
 import { log } from "../shared/log.mjs";
 import { webAccessEnabled } from "../shared/web-access.mjs";
@@ -475,6 +476,7 @@ export function buildDockerRunArgs({
   // Host-mount mode: bind mounts to attach, and the entrypoint/command that
   // replace the image's mounting entrypoint. Absent → unchanged behaviour.
   binds = [],
+  library = null,
   entrypoint = null,
   command = [],
   // The guest only needs FUSE when it mounts its own workspace.
@@ -581,6 +583,7 @@ export function buildDockerRunArgs({
   // 不需要有這個群組。docker exec（bash 工具、終端機、快照）沿用容器的附加群組。
   for (const gid of groupAdd) args.push("--group-add", String(gid));
   for (const bind of binds) args.push("-v", bind);
+  if (library) args.push(...libraryMountArgs(library));
   if (entrypoint) args.push("--entrypoint", entrypoint);
   if (cpus) args.push("--cpus", String(cpus));
   if (memoryMb) {
@@ -1108,6 +1111,7 @@ export function planAdoption(inspect, {
     return no("network_changed");
   }
 
+  if (!validLibraryMount(inspect)) return no("library_mount_invalid");
   const mounts = Array.isArray(inspect?.Mounts) ? inspect.Mounts : [];
   const bindAt = (dest) => mounts.find((m) => m?.Destination === dest && m?.Type === "bind")?.Source || null;
   // Mount mode: an in-guest container holds CAP_SYS_ADMIN, /dev/fuse and a
@@ -1281,6 +1285,7 @@ export function createDockerClient({
 
   // sandboxId -> { containerId, meta, createdAt }
   const sandboxes = new Map();
+  const prepareLibrary = createLibraryPreparer(dockerRunner, resolvePullPolicy);
 
   // Memoized one-shot probe of the daemon's storage driver. Cached because it
   // cannot change under a running daemon and createSandbox is on the hot path.
@@ -1369,6 +1374,12 @@ export function createDockerClient({
       // the argv's own exit, so no other path can skip it.
       const authorized = authorizeImageOverride(requestedImage, { context: { userId: userId || null, sessionId: sessionId || null } });
       const imageOverride = authorized?.ref ?? null;
+      // Arbitrary caller-selected images may have a different ABI. Only the
+      // deployment's standard image consumes its operator-managed library.
+      // No isolation requirement: docker gives every container its own writable
+      // layer over an image mount, so even an in-guest sandbox (SYS_ADMIN) that
+      // remounts it read-write changes only its own view (scripts/library-smoke.mjs in CAC).
+      const library = imageOverride ? null : await prepareLibrary(image);
       const { bucket, subpath } = resolveWorkspaceLocation({
         workspaceMountPath, workspaceMode, workspaceOwner,
       });
@@ -1457,8 +1468,9 @@ export function createDockerClient({
         ? wantStorageGb
         : undefined;
 
-      const runArgs = buildDockerRunArgs({
+      const runArgs = (library) => buildDockerRunArgs({
         image: imageOverride || image,
+        library,
         env: containerEnv,
         network,
         networkPolicy,
@@ -1508,7 +1520,14 @@ export function createDockerClient({
 
       let containerId;
       try {
-        containerId = (await dockerRunner(runArgs)).trim();
+        containerId = (await dockerRunner(runArgs(library)).catch(async (err) => {
+          if (!library) throw err;
+          // The library only saves downloads: whatever is wrong with it, open without it.
+          await dockerRunner(["rm", "-f", sandboxId], { timeoutMs: 10_000 }).catch(() => {});
+          const id = await dockerRunner(runArgs(null));
+          prepareLibrary.failed(library, err);
+          return id;
+        })).trim();
       } catch (err) {
         releaseHolds();
         log("error", "docker.sandbox_create_failed", {

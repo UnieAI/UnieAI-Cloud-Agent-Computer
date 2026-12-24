@@ -57,7 +57,7 @@ RUN case "$(uname -m)" in \
 # /var/run/docker.sock (docker-OUT-of-docker; sibling containers on the host
 # daemon, NOT a nested dockerd). Without the client binary the spawn ENOENTs and
 # every exec hangs. Static binary → no daemon, no apt repo wiring.
-ARG DOCKER_CLI_VERSION=27.3.1
+ARG DOCKER_CLI_VERSION=29.8.2
 RUN arch="$(uname -m)" \
     && curl -fsSL "https://download.docker.com/linux/static/stable/${arch}/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz \
     && tar -xzf /tmp/docker.tgz -C /tmp docker/docker \

@@ -35,6 +35,9 @@ services:
       SANDBOX_HOST_MOUNT_ROOT: ${CAC_MOUNT_ROOT:-/var/lib/cac/mnt}
       SANDBOX_S3_CREDENTIALS: omit
       SANDBOX_DOCKER_IMAGE: ${SANDBOX_DOCKER_IMAGE:-cac-sandbox:local}
+      SANDBOX_LIBRARY_CATALOG_URL: ${SANDBOX_LIBRARY_CATALOG_URL:-}
+      SANDBOX_LIBRARY_REPOSITORY: ${SANDBOX_LIBRARY_REPOSITORY:-}
+      SANDBOX_LIBRARY_IMAGE: ${SANDBOX_LIBRARY_IMAGE:-}
       SANDBOX_DOCKER_NETWORK: ${CAC_PROJECT:-cac}-sandbox
       # Labels this deployment's sandboxes; boot and shutdown remove only these,
       # never another deployment's on the same dockerd.
@@ -75,6 +78,28 @@ services:
     depends_on:
       seaweedfs-init: { condition: service_completed_successfully, required: false }
     mem_limit: 1g
+
+  # Optional read-only catalog. The operator CLI writes this directory on the host.
+  library-store:
+    profiles: [ shared-library ]
+    image: ${CAC_IMAGE:-cac/runtime:local}
+    command: ["node", "apps/library-store/src/server.mjs"]
+    restart: unless-stopped
+    environment:
+      CAC_LIBRARY_STATE: /catalog
+      CAC_LIBRARY_PORT: "4040"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:4040/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    read_only: true
+    cap_drop: [ ALL ]
+    security_opt: [ "no-new-privileges:true" ]
+    volumes:
+      - ${CAC_LIBRARY_STATE:-./library-catalog}:/catalog:ro
+    networks: [ store ]
+    mem_limit: 128m
 
   # ── The bundled object store (profile bundled-s3). Skip it to use your own S3.
   seaweedfs:
