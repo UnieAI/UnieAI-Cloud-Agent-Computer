@@ -15,6 +15,7 @@ import { startPythonExec } from "./python.mjs";
 import { startFileOpExec } from "./file_ops.mjs";
 import { officialHarnessHold } from "./official-hold.mjs";
 import { prepareArtifactBaseline } from "../artifacts/persist.mjs";
+import { needsPackages } from "../env-capture/needs-packages.mjs";
 import { isReadOnlyCommand } from "../../../../packages/ava-local-protocol/src/shell-policy.mjs";
 
 function clampTimeout(value) {
@@ -61,7 +62,9 @@ export async function dispatchExec({ sandboxId, kind, payload = {}, timeoutMs })
   // subsequent execs short-circuit without paying any await overhead.
   // Reused sandboxes never have a promise — env carried over from the
   // prior lease.
-  if (poolEntry.restorePromise) {
+  // Looking around (ls, cat, reading a file) does not need the packages: a user with a
+  // heavy set would otherwise wait for all of it before the first directory listing.
+  if (poolEntry.restorePromise && needsPackages(kind, payload)) {
     try {
       await poolEntry.restorePromise;
     } catch {

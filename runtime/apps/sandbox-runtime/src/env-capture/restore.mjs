@@ -45,7 +45,16 @@ const RESTORE_LOG_PATH = "/workspace/.unieai/restore.log";
 // the user's first command waits for it, now in every new sandbox.
 const PIP_TIMEOUT_MS = 5 * 60_000;
 const NPM_TIMEOUT_MS = 5 * 60_000;
+// A package site that drops our packets: left alone, pip and npm try each address again
+// and again for minutes. How long it has been quiet says nothing (on a busy host they
+// need that long just to start), so from here on look at the connections themselves.
+const UNREACHABLE_MS = 25_000;
+// Succeeds when connections are waiting for an answer (02) and none has got one (01).
+const UNANSWERED = `awk 'FNR>1{n[$4]++} END{exit !(n["02"] && !n["01"])}' /proc/net/tcp /proc/net/tcp6`;
 const PROBE_TIMEOUT_MS = 10_000;
+// Members of a project share the manifest, and each of them can edit it. A row is a
+// package, never an option (`--index-url=...`) or an address for everybody else's pip.
+const PACKAGE_NAME = /^(?:@[A-Za-z0-9._~-]+\/)?[A-Za-z0-9][A-Za-z0-9._~-]*$/;
 // 內網保證：沒有外網時（AGENT_CODE_WEB_ACCESS=false，AI 的上網工具被關閉），連網安裝會一路等到 5 分鐘逾時、批次失敗後還逐一套件重試。
 // 這時改成只用本機快取（pip --no-index、npm --offline）、最多等 30 秒、失敗也不逐一重試；映像裡本來就有的釘版套件照樣算已安裝。
 // ENV_CAPTURE_OFFLINE（true／false）是內部覆寫（測試、除錯用），不放進客戶版 env.example。
@@ -179,7 +188,7 @@ async function restorePython({ backend, sandboxId, packages }) {
   // Packages with a known version pin → `name==version`, unpinned → bare
   // `name` (pip picks latest matching). Skip empty names defensively.
   let wanted = packages
-    .filter((p) => p && typeof p.name === "string" && p.name.trim())
+    .filter((p) => p && PACKAGE_NAME.test(p.name))
     .map((p) => ({
       pkg: p,
       spec: typeof p.version === "string" && p.version.trim() ? `${p.name}==${p.version}` : p.name
@@ -196,7 +205,8 @@ async function restorePython({ backend, sandboxId, packages }) {
   const install = (items, timeoutMs) => quickExec({
     backend,
     sandboxId,
-    command: `PIP_BREAK_SYSTEM_PACKAGES=1 pip install --disable-pip-version-check --no-input${offline ? " --no-index" : ""} ${items.map((w) => shellQuote(w.spec)).join(" ")}`,
+    network: !offline,
+    command: `PIP_BREAK_SYSTEM_PACKAGES=1 pip install --disable-pip-version-check --no-input --retries 3${offline ? " --no-index" : ""} ${items.map((w) => shellQuote(w.spec)).join(" ")}`,
     timeoutMs
   });
   const remaining = () => PIP_TIMEOUT_MS - (Date.now() - startedAt);
@@ -205,7 +215,7 @@ async function restorePython({ backend, sandboxId, packages }) {
   // that one and go again, so a single withdrawn package costs one retry, not
   // one pip call per package in every new sandbox.
   let result = await install(wanted, offline ? OFFLINE_TIMEOUT_MS : PIP_TIMEOUT_MS);
-  while (!result.ok && !offline && remaining() > 0) {
+  while (!result.ok && !offline && !unreachable(result) && remaining() > 0) {
     const missing = /No matching distribution found for (\S+)/.exec(result.stderr)?.[1];
     const rest = wanted.filter((w) => w.spec !== missing);
     if (rest.length === wanted.length) break;
@@ -215,8 +225,9 @@ async function restorePython({ backend, sandboxId, packages }) {
     result = await install(wanted, remaining());
   }
   if (result.ok) return done(wanted.map((w) => w.pkg));
-  if (offline) {
-    log("warn", "env_restore.python_offline_failed", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
+  if (offline || unreachable(result)) {
+    // One package at a time would only wait as many times. The rows stay for the next sandbox.
+    log("warn", offline ? "env_restore.python_offline_failed" : "env_restore.python_unreachable", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
     return done([]);
   }
   // Fall back to per-package so one bad spec doesn't kill the whole restore.
@@ -240,6 +251,11 @@ async function restorePython({ backend, sandboxId, packages }) {
     }
   }
   return done(restored);
+}
+
+/** The package site could not be reached at all (pip says "no matching distribution" then, too). */
+function unreachable(result) {
+  return result.unanswered || /Retry\(total=0\b[^\n]*connection broken|\b(?:ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH)\b|network timeout at/.test(result.stderr);
 }
 
 async function restoreNode({ backend, sandboxId, packages }) {
@@ -271,7 +287,7 @@ async function restoreNode({ backend, sandboxId, packages }) {
   });
 
   const specs = packages
-    .filter((p) => p && typeof p.name === "string" && p.name.trim())
+    .filter((p) => p && PACKAGE_NAME.test(p.name))
     .map((p) =>
       typeof p.version === "string" && p.version.trim()
         ? `${p.name}@${p.version}`
@@ -281,18 +297,21 @@ async function restoreNode({ backend, sandboxId, packages }) {
 
   const quoted = specs.map(shellQuote).join(" ");
   const offline = isOffline();
-  const cmd = `cd /workspace && npm install --no-fund --no-audit${offline ? " --offline" : ""} ${quoted}`;
+  const startedAt = Date.now();
+  const remaining = () => NPM_TIMEOUT_MS - (Date.now() - startedAt);
+  const cmd = `cd /workspace && npm install --no-fund --no-audit --fetch-retry-maxtimeout=10000${offline ? " --offline" : ""} ${quoted}`;
   const result = await quickExec({
     backend,
     sandboxId,
+    network: !offline,
     command: cmd,
     timeoutMs: offline ? OFFLINE_TIMEOUT_MS : NPM_TIMEOUT_MS
   });
   if (result.ok) {
     return { installed: specs.length, failed: 0 };
   }
-  if (offline) {
-    log("warn", "env_restore.node_offline_failed", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
+  if (offline || unreachable(result)) {
+    log("warn", offline ? "env_restore.node_offline_failed" : "env_restore.node_unreachable", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
     return { installed: 0, failed: specs.length };
   }
   // Same fallback pattern as python: per-package retry on batch fail.
@@ -304,11 +323,13 @@ async function restoreNode({ backend, sandboxId, packages }) {
   let installed = 0;
   let failed = 0;
   for (const spec of specs) {
+    if (remaining() <= 0) return { installed, failed: specs.length - installed };
     const one = await quickExec({
       backend,
       sandboxId,
-      command: `cd /workspace && npm install --no-fund --no-audit ${shellQuote(spec)}`,
-      timeoutMs: NPM_TIMEOUT_MS
+      network: true,
+      command: `cd /workspace && npm install --no-fund --no-audit --fetch-retry-maxtimeout=10000 ${shellQuote(spec)}`,
+      timeoutMs: remaining()
     });
     if (one.ok) installed += 1;
     else {
@@ -375,7 +396,7 @@ async function appendRestoreLog({ backend, sandboxId, summary }) {
   }
 }
 
-async function quickExec({ backend, sandboxId, command, timeoutMs }) {
+async function quickExec({ backend, sandboxId, command, timeoutMs, network = false }) {
   let handle;
   try {
     handle = await backend.execProcess(sandboxId, { kind: "bash", command, timeoutMs });
@@ -387,7 +408,23 @@ async function quickExec({ backend, sandboxId, command, timeoutMs }) {
   // One stream each, not one decode per chunk (exec/utf8-chunks.mjs).
   const outText = chunkDecoder();
   const errText = chunkDecoder();
-  return await new Promise((resolve) => {
+  let unanswered = false;
+  let seen = 0;
+  const look = async () => {
+    // Twice in a row: a connection that is just being made looks the same for a moment.
+    seen = (await quickExec({ backend, sandboxId, command: UNANSWERED, timeoutMs: PROBE_TIMEOUT_MS })).ok ? seen + 1 : 0;
+    if (!watch) return;
+    if (seen < 2) { watch = setTimeout(look, 3_000); return; }
+    unanswered = true;
+    handle.cancel?.();
+  };
+  let watch = network && setTimeout(look, UNREACHABLE_MS);
+  return await new Promise((settle) => {
+    const resolve = (result) => {
+      clearTimeout(watch);
+      watch = null;
+      settle({ ...result, ok: result.ok && !unanswered, unanswered });
+    };
     handle.on("stdout", (chunk) => {
       stdout += outText.write(chunk);
     });

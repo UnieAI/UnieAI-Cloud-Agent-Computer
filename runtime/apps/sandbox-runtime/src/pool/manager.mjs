@@ -44,6 +44,7 @@ import {
 } from "../cube/filer-exposure.mjs";
 import { closeSandboxTerminals } from "../terminal/registry.mjs";
 import { localAgentSessions } from "../agent/registry.mjs";
+import { finishCapture } from "../env-capture/index.mjs";
 import { restoreFromManifest } from "../env-capture/restore.mjs";
 import { _bindActiveLookup } from "./machine-kind.mjs";
 // 「這台機器現在還連著嗎」。這是機器綁定那一列**唯一**的失效訊號 —— 它沒有
@@ -1471,6 +1472,9 @@ async function releaseSandboxBody(sandboxId, entry, { keepWorkspace = false, des
   // 使用者看到的是一個「還連著」但每一個按鍵都石沉大海的框。
   try { await closeSandboxTerminals(sandboxId); } catch { /* 收不掉也不能擋住回收 */ }
   await localAgentSessions.release(sandboxId);
+  // The packages live in this container; what was just installed has to be on record before it goes.
+  const recording = destroy ? finishCapture(sandboxId) : null;
+  if (recording) await recording;
 
   // ── Final S3 sync for user-mode sandboxes ────────────────────────────────
   // H3 fix: the prior design raced the final flush against a ~30s budget and,

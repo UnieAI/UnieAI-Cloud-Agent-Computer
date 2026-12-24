@@ -17,6 +17,15 @@ export function isLocalMachineSandbox(sandboxId) {
   }
 }
 
+/** Which /workspace a sandbox has: members of one project share it, each with a sandbox of their own. */
+export function workspaceKeyOf(sandboxId) {
+  let entry = null;
+  try { entry = _getActive?.(sandboxId); } catch { /* unknown: on its own */ }
+  if (entry?.workspaceMode !== "user") return sandboxId;
+  // A personal workspace is recorded as either `user:<id>` or nothing (manager.mjs ownerSlotOf).
+  return !entry.workspaceOwner || entry.workspaceOwner === entry.userId ? `user:${entry.userId}` : entry.workspaceOwner;
+}
+
 /** Called once by pool/manager.mjs at module init to wire the lookup. */
 export function _bindActiveLookup(fn) {
   _getActive = fn;

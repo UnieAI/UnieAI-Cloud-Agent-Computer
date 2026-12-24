@@ -53,6 +53,7 @@ import {
 } from "./pool/manager.mjs";
 import { sandboxUsage } from "./pool/usage.mjs";
 import { restartSandbox } from "./pool/restart.mjs";
+import { finishAllCaptures } from "./env-capture/index.mjs";
 import { dispatchExec } from "./exec/runner.mjs";
 import { attachListener, cancelExec, gcFinishedExecs, interruptRunningExecs } from "./exec/streams.mjs";
 import { snapshotCreate, snapshotRestore, snapshotRestoreFile, snapshotList, snapshotDiff, snapshotFileDiff, snapshotChanges, snapshotWatch } from "./snapshot/index.mjs";
@@ -2266,7 +2267,8 @@ function shutdown(signal) {
     : import("./cube/index.mjs")
       .then(({ getHostMountManager }) => getHostMountManager()?.shutdown?.())
       .catch((err) => log("warn", "sandbox.host_mount_shutdown_failed", { error: err?.message || String(err) })));
-  capped(drainForShutdown({ timeoutMs: 5_000 }).catch(() => {}), 5_500)
+  // Record what was just installed while the sandboxes still exist.
+  capped(Promise.all([drainForShutdown({ timeoutMs: 5_000 }).catch(() => {}), finishAllCaptures({ timeoutMs: 5_000 }).catch(() => {})]), 5_500)
     .then(() => capped(removeSandboxes(), 6_000))
     .then(() => capped(unmount(), 5_000))
     .then(() => capped(closed, 1_000))

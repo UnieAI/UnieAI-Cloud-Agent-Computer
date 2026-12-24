@@ -23,7 +23,8 @@ import {
   applyChanges, readBaseline, readPythonState, withoutImagePackages, writeBaseline
 } from "./user-packages.mjs";
 
-const QUERY_TIMEOUT_MS = 15_000;
+// Nobody waits for these, and on a busy host (20 sandboxes at once) `pip list` took 18 s.
+const QUERY_TIMEOUT_MS = 60_000;
 
 /**
  * Run a one-shot command and collect its stdout. Returns
@@ -176,8 +177,11 @@ async function readRuntimeVersions({ backend, sandboxId }) {
  * try/catch so a hiccup in any one query doesn't poison the others —
  * we keep whatever sections succeeded and roll back the failed ones
  * to their prior manifest values.
+ *
+ * `inTurn(update)` runs the read-change-write part when no other sandbox of the same
+ * workspace is in it. Resolves to false when the install could not be recorded.
  */
-export async function syncManifest({ backend, sandboxId, trigger }) {
+export async function syncManifest({ backend, sandboxId, trigger, inTurn = (update) => update() }) {
   const startedAt = Date.now();
   const run = (command) => quickExec({ backend, sandboxId, command });
 
@@ -190,11 +194,19 @@ export async function syncManifest({ backend, sandboxId, trigger }) {
     readBaseline(run)
   ]);
 
-  // Read last, right before the write: other sandboxes of this user share the file.
+  if (!python && trigger?.ecosystem === "python") {
+    log("warn", "env_capture.python_unreadable", { sandboxId });
+    return false;
+  }
+  return inTurn(() => updateManifest({ backend, sandboxId, trigger, startedAt, run, versions, python, nodePackages, baseline }));
+}
+
+async function updateManifest({ backend, sandboxId, trigger, startedAt, run, versions, python, nodePackages, baseline }) {
+  // Read last, right before the write: other sandboxes of this workspace share the file.
   const prior = await readManifestForUpdate({ run });
   if (!prior) {
     log("warn", "env_capture.sync_aborted_read", { sandboxId });
-    return;
+    return false;
   }
   const next = { ...prior };
 
@@ -225,7 +237,7 @@ export async function syncManifest({ backend, sandboxId, trigger }) {
       sandboxId,
       message: err?.message || String(err)
     });
-    return;
+    return false;
   }
 
   await appendCaptureLog({
@@ -250,6 +262,7 @@ export async function syncManifest({ backend, sandboxId, trigger }) {
     nodeCount: next.node.packages.length,
     durationMs: Date.now() - startedAt
   });
+  return true;
 }
 
 function packageListsEqual(a, b) {

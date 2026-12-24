@@ -2466,6 +2466,9 @@ function spawnDockerExec({
     emitExit(null, null, err?.message || String(err));
   });
   child.on("close", (code, signal) => {
+    // Docker CLI 29 ends with exit code 0 when it is told to stop: a command that was
+    // cut off must not look like one that succeeded.
+    if (stopRequested && code === 0) { emitExit(null, "SIGTERM", null); return; }
     // A cancel / timeout is not a mystery to explain, and nothing to diagnose.
     if (!diagnoseFailure || stopRequested || exitEmitted || code === 0 || code === null) {
       emitExit(code, signal, null);
