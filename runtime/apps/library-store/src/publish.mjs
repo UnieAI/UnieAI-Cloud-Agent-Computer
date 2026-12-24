@@ -14,7 +14,7 @@ const SPLIT = `split() { cd "$1" 2>/dev/null || return 0; for e in * .[!.]*; do 
 
 const HOOK_HELP = "The sandbox image has no shared-library hook: rebuild it with docker/sandbox-template/library-hook.sh";
 
-export function buildInputs({ base, packages }) {
+export function buildInputs({ base, baseIds = [], packages }) {
   const python = packages.filter((p) => p.ecosystem === "python").map((p) => `${p.name}==${p.version}`).join("\n");
   const node = Object.fromEntries(packages.filter((p) => p.ecosystem === "npm").map((p) => [p.name, p.version]));
   // Same base/ABI as the deployment. Only the resulting library tree goes into
@@ -49,10 +49,31 @@ RUN npm install --prefix /out/node --omit=dev --ignore-scripts --no-audit --no-f
     split /out/python python; split /out/node/node_modules node/node_modules; \\
     cp -a /out/. /layers/${LAYERS}/ && chmod -R a+rX,ug-s /layers && find /layers -exec touch -h -d @0 {} +
 FROM scratch
-LABEL unieai.library.base="${base}"
+LABEL unieai.library.base="${base}" unieai.library.base-ids="${baseIds.join(",")}"
 ${Array.from({ length: LAYERS + 1 }, (_, i) => `COPY --link --from=builder /layers/${i}/ /`).join("\n")}
 `,
   };
+}
+
+/** The base's image ID for each platform. A host that loaded the sandbox image from a
+ * tar instead of pulling it knows no registry digest, only this ID. Other hosts do not
+ * need it, so failing to read it is no reason not to publish. */
+export function baseIds({ base, platform }, run = execFileSync, warn = console.warn) {
+  let reason = `no ${platform} variant`;
+  try {
+    const read = (ref) => JSON.parse(run("docker", ["buildx", "imagetools", "inspect", "--raw", ref], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] }));
+    const top = read(base);
+    const wanted = platform.split(",");
+    const images = top.manifests
+      ? top.manifests.filter((m) => wanted.includes([m.platform?.os, m.platform?.architecture].join("/"))).map((m) => read(`${base.split("@")[0]}@${m.digest}`))
+      : [top];
+    const ids = images.map((image) => image.config?.digest).filter((id) => /^sha256:[a-f0-9]{64}$/.test(id));
+    if (ids.length) return ids;
+  } catch (error) {
+    reason = String(error?.stderr || error?.message).trim().split("\n").at(-1);
+  }
+  warn(`Could not read the sandbox image's ID (${reason}). Hosts that loaded the image from a file, not from the registry, will not find this release.`);
+  return [];
 }
 
 export async function publishImage(release, run = execFileSync) {
@@ -67,3 +88,4 @@ export async function publishImage(release, run = execFileSync) {
     await rm(directory, { recursive: true, force: true });
   }
 }
+publishImage.baseIds = baseIds;

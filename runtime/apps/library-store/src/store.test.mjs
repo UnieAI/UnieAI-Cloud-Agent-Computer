@@ -7,7 +7,7 @@ import { once } from "node:events";
 import { request } from "node:http";
 import { writeFileSync } from "node:fs";
 import { activeRelease, addPackages, parsePackage, readCatalog, rebase, rollback } from "./store.mjs";
-import { buildInputs, publishImage } from "./publish.mjs";
+import { baseIds, buildInputs, publishImage } from "./publish.mjs";
 import { createLibraryServer } from "./server.mjs";
 
 const options = { repository: "registry.example.com/cac/libs", base: "registry.example.com/cac/sandbox@sha256:" + "b".repeat(64), platform: "linux/amd64" };
@@ -143,4 +143,38 @@ test("a malformed request does not take the catalog down", async (t) => {
   writeFileSync(join(directory, "catalog.json"), "{ half a fi");
   assert.equal((await fetch(`http://127.0.0.1:${port}/v1/current`)).status, 503);
   assert.equal((await fetch(`http://127.0.0.1:${port}/healthz`)).status, 503);
+});
+
+test("a host that knows the sandbox image only by its ID gets the same release", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "cac-library-ids-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const platforms = { "linux/amd64": digest("1"), "linux/arm64": digest("2"), "unknown/unknown": digest("3") };
+  const run = (_command, args) => {
+    const at = args.at(-1).split("@")[1];
+    if (at === digest("b")) return JSON.stringify({ manifests: Object.entries(platforms).map(([p, d]) => ({ digest: d, platform: { os: p.split("/")[0], architecture: p.split("/")[1] } })) });
+    return JSON.stringify({ config: { digest: at === digest("9") ? digest("8") : at.replace(/.$/, "f") } });
+  };
+  const id = (d) => d.replace(/.$/, "f");
+  assert.deepEqual(baseIds({ base: options.base, platform: "linux/amd64" }, run), [id(digest("1"))]);
+  assert.deepEqual(baseIds({ base: options.base, platform: "linux/amd64,linux/arm64" }, run), [id(digest("1")), id(digest("2"))]);
+  assert.deepEqual(baseIds({ base: "r.example.com/x@" + digest("9"), platform: "linux/amd64" }, run), [digest("8")], "a single-platform image has no index");
+  const warnings = [];
+  assert.deepEqual(baseIds({ base: options.base, platform: "linux/s390x" }, run, (w) => warnings.push(w)), []);
+  assert.deepEqual(baseIds(options, () => { throw Object.assign(new Error("x"), { stderr: "ERROR: server gave HTTP response to HTTPS client\n" }); }, (w) => warnings.push(w)), [], "a plain-HTTP registry can still be published to");
+  assert.match(warnings.join("\n"), /no linux\/s390x variant[^]*HTTP response/);
+
+  let ids = [digest("7")], built;
+  const publish = Object.assign(async (release) => { built = release; return digest("a"); }, { baseIds: () => ids });
+  const one = await addPackages(directory, { ...options, ecosystem: "python", specs: ["idna==3.10"] }, publish);
+  assert.match(buildInputs(built).Dockerfile, new RegExp(`unieai.library.base-ids="${digest("7")}"`));
+  assert.equal(activeRelease(await readCatalog(directory), [digest("7")]).id, one.id);
+  const two = await addPackages(directory, { ecosystem: "python", specs: ["idna==3.11"] }, publish);
+  assert.equal(activeRelease(await readCatalog(directory), [digest("7")]).id, two.id, "follows updates");
+  await rollback(directory, one.id);
+  assert.equal(activeRelease(await readCatalog(directory), [digest("7")]).id, one.id, "and rollbacks");
+  ids = [digest("6")];
+  const next = await rebase(directory, { base: "registry.example.com/cac/sandbox@" + digest("e") }, publish);
+  assert.equal(activeRelease(await readCatalog(directory), [digest("6")]).id, next.id);
+  assert.equal(activeRelease(await readCatalog(directory), [digest("7")]).id, one.id);
+  assert.equal(activeRelease(await readCatalog(directory), [digest("5")]), null);
 });

@@ -181,13 +181,67 @@ test("allocation prepares and mounts the library only for the standard image, in
   const client = createDockerClient({ dockerRunner, workspaceMountMode: "host", hostMount, capDropAll: true });
   await assert.rejects(client.createSandbox(params), /stop after docker run/);
   assert.ok(calls.some((args) => args[0] === "image" && args[1] === "inspect" && args.at(-1) === ref));
-  assert.ok(calls.at(-1).includes("unieai.library-image=" + ref));
+  const withLibrary = (args) => args[0] === "run" && args.includes("unieai.library-image=" + ref);
+  assert.ok(calls.filter((args) => args[0] === "run" && !args.includes("65534:65534")).some(withLibrary));
+  assert.ok(!withLibrary(calls.at(-1)), "the second try is without the library");
   calls.length = 0;
   await assert.rejects(client.createSandbox({ ...params, image: "localhost/bench/custom:1" }), /stop after docker run/);
   assert.ok(!calls.some((args) => args.includes(ref) || args.includes("unieai.library-image=" + ref)));
   calls.length = 0;
   // The mount is a private layer per container, so in-guest deployments get it too.
-  const guest = createDockerClient({ dockerRunner, workspaceMountMode: "in-guest" });
+  const guest = createDockerClient({ dockerRunner, workspaceMountMode: "in-guest" }); // its own memory of what works
   await assert.rejects(guest.createSandbox(params), /stop after docker run/);
   assert.ok(calls.some((args) => args.includes("SYS_ADMIN") && args.includes("unieai.library-image=" + ref)));
+});
+
+test("a library image that is damaged on the host costs one retry, not the sandbox", async (t) => {
+  const previous = process.env.SANDBOX_LIBRARY_IMAGE;
+  t.after(() => { if (previous === undefined) delete process.env.SANDBOX_LIBRARY_IMAGE; else process.env.SANDBOX_LIBRARY_IMAGE = previous; });
+  process.env.SANDBOX_LIBRARY_IMAGE = ref;
+  const tries = [], removed = [];
+  const dockerRunner = async (args) => {
+    if (args[0] === "image") return JSON.stringify(args.at(-1) === ref ? lib : base);
+    if (args[0] === "rm") removed.push(args.at(-1));
+    if (args[0] !== "run" || args.includes("65534:65534")) return "";
+    const mounted = args.includes("unieai.library-image=" + ref);
+    tries.push([args[args.indexOf("--name") + 1], mounted]);
+    if (mounted) throw new Error("failed to mount: no such file or directory");
+    return "container-id";
+  };
+  const hostMount = { async acquire() { return { mountPath: "/mnt/w", release() {} }; } };
+  const client = createDockerClient({ dockerRunner, workspaceMountMode: "host", hostMount, capDropAll: true });
+  const params = { workspaceMountPath: "/mnt/agent-fs/users/test/workspace" };
+  const first = await client.createSandbox(params);
+  assert.deepEqual(tries, [[first.sandboxId, true], [first.sandboxId, false]]);
+  assert.deepEqual(removed, [first.sandboxId], "the container docker left behind has the same name");
+  await client.createSandbox(params);
+  assert.equal(tries.length, 3, "the next sandbox does not try it again");
+  assert.equal(tries[2][1], false);
+});
+
+test("a sandbox image loaded from a tar is recognised by its ID", async () => {
+  const loaded = { ...base, RepoDigests: [] };
+  assert.throws(() => validateLibraryCompatibility(lib, loaded), { code: "library_incompatible_base" });
+  const ids = (value) => ({ ...lib, Config: { Labels: { "unieai.library.base": baseRef, "unieai.library.base-ids": value } } });
+  validateLibraryCompatibility(ids(base.Id), loaded);
+  validateLibraryCompatibility(ids(`sha256:${"e".repeat(64)},${base.Id}`), loaded);
+  assert.throws(() => validateLibraryCompatibility(ids("sha256:" + "e".repeat(64)), loaded), { code: "library_incompatible_base" });
+});
+
+test("while a new release is being pulled, only the first sandbox waits, and briefly", async () => {
+  let finish;
+  const docker = host({ images: [ref], pull: () => new Promise((resolve) => { finish = resolve; }) });
+  let image = ref, asked = 0;
+  const prepare = createLibraryPreparer(docker.runner, () => null, { env, waitMs: 5_000, refreshMs: 30, retryMs: 1, fetcher: async () => { asked += 1; return Response.json({ image }); } });
+  await prepare(baseImage);
+  image = nextRef;
+  const started = Date.now();
+  assert.equal(await prepare(baseImage), ref);
+  assert.ok(Date.now() - started < 1_000, "an older release is there: no reason to wait for the new one");
+  await new Promise((resolve) => setTimeout(resolve, 20)); // retryMs has passed, the pull has not ended
+  assert.equal(await prepare(baseImage), ref);
+  assert.equal(asked, 2);
+  finish();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(await prepare(baseImage), nextRef);
 });

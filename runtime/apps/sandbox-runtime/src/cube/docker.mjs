@@ -1468,7 +1468,7 @@ export function createDockerClient({
         ? wantStorageGb
         : undefined;
 
-      const runArgs = buildDockerRunArgs({
+      const runArgs = (library) => buildDockerRunArgs({
         image: imageOverride || image,
         library,
         env: containerEnv,
@@ -1520,7 +1520,14 @@ export function createDockerClient({
 
       let containerId;
       try {
-        containerId = (await dockerRunner(runArgs)).trim();
+        containerId = (await dockerRunner(runArgs(library)).catch(async (err) => {
+          if (!library) throw err;
+          // The library only saves downloads: whatever is wrong with it, open without it.
+          await dockerRunner(["rm", "-f", sandboxId], { timeoutMs: 10_000 }).catch(() => {});
+          const id = await dockerRunner(runArgs(null));
+          prepareLibrary.failed(library, err);
+          return id;
+        })).trim();
       } catch (err) {
         releaseHolds();
         log("error", "docker.sandbox_create_failed", {

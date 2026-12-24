@@ -4,6 +4,8 @@ import { log } from "../shared/log.mjs";
 export const LIBRARY_MOUNT = "/opt/cac-library";
 export const LIBRARY_LABEL = "unieai.library-image";
 export const LIBRARY_BASE_LABEL = "unieai.library.base";
+/** The same base by image ID: what a host knows an image by when it was loaded from a tar, not pulled. */
+export const LIBRARY_BASE_IDS_LABEL = "unieai.library.base-ids";
 const PINNED = /^[a-z0-9][a-z0-9._:/-]*@sha256:[a-f0-9]{64}$/;
 
 export function validateLibraryImage(ref, repository) {
@@ -52,8 +54,9 @@ const imageDigests = (image) => [...new Set([image?.Id, image?.Descriptor?.diges
  * a locally loaded image may be addressed by its ID rather than a registry name.
  */
 export function validateLibraryCompatibility(library, base) {
-  const digest = validateLibraryImage(library?.Config?.Labels?.[LIBRARY_BASE_LABEL]).split("@")[1];
-  if (!imageDigests(base).includes(digest) || library.Os !== "linux" || library.Os !== base?.Os ||
+  const labels = library?.Config?.Labels;
+  const built = [validateLibraryImage(labels?.[LIBRARY_BASE_LABEL]).split("@")[1], ...(labels[LIBRARY_BASE_IDS_LABEL] ?? "").split(",").filter(Boolean)];
+  if (!imageDigests(base).some((digest) => built.includes(digest)) || library.Os !== "linux" || library.Os !== base?.Os ||
       library.Architecture !== base?.Architecture) {
     throw new SandboxError("library_incompatible_base", "Shared-library artifact does not match the standard sandbox image and platform", 503);
   }
@@ -62,9 +65,10 @@ export function validateLibraryCompatibility(library, base) {
 /** The library saves downloads; it is never a reason to refuse a sandbox. Whatever
  * goes wrong (catalog, registry, a docker without image mounts, a mismatched base)
  * the sandbox gets the last release proven on this host, or none, and the cause is
- * logged. A slow pull keeps running after `waitMs`, for the next sandbox.
+ * logged. A slow pull keeps running after `waitMs` (`refreshMs` when there is an older
+ * release to use meanwhile) and nobody else waits for it.
  */
-export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.env, fetcher = fetch, waitMs = 20_000, retryMs = 30_000 } = {}) {
+export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.env, fetcher = fetch, waitMs = 20_000, refreshMs = 3_000, retryMs = 30_000 } = {}) {
   const ready = new Map(); // sandbox image ID → release that mounted successfully on it
   const loading = new Map();
   let retryAt = 0;
@@ -108,19 +112,24 @@ export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.
     return loading.get(key);
   }
 
-  return async function prepare(baseImage) {
+  async function prepare(baseImage) {
     if (!env.SANDBOX_LIBRARY_IMAGE?.trim() && !env.SANDBOX_LIBRARY_CATALOG_URL?.trim()) return null;
     const base = await inspect(baseImage).catch(() => null);
     if (!base) return null; // not on this host yet: docker run fetches it, the next sandbox gets the library
     if (Date.now() >= retryAt) {
       let timer;
+      const work = current(base);
       try {
         const late = new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new SandboxError("library_not_ready", "Shared library is still being prepared", 503)), waitMs);
+          timer = setTimeout(() => reject(new SandboxError("library_not_ready", "Shared library is still being prepared", 503)), ready.has(base.Id) ? Math.min(refreshMs, waitMs) : waitMs);
         });
-        return await Promise.race([current(base), late]);
+        return await Promise.race([work, late]);
       } catch (error) {
         retryAt = Date.now() + retryMs;
+        if (error?.code === "library_not_ready") {
+          retryAt = Infinity; // until this attempt ends; every part of it has a time limit
+          work.then(() => { retryAt = 0; }, () => { retryAt = Date.now() + retryMs; });
+        }
         log("error", "shared_library.unavailable", { code: error?.code, message: error?.message, using: ready.get(base.Id) ?? null });
       } finally {
         clearTimeout(timer);
@@ -128,7 +137,16 @@ export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.
     }
     const previous = ready.get(base.Id);
     return previous ? inspect(previous).then(() => previous, () => null) : null;
+  }
+
+  /** A sandbox did not start with this release but did without it (a damaged or just
+   * removed image): stop using it until the mount check passes again. */
+  prepare.failed = (ref, error) => {
+    for (const [id, using] of ready) if (using === ref) ready.delete(id);
+    retryAt = Date.now() + retryMs;
+    log("error", "shared_library.unavailable", { code: "library_mount_failed", message: String(error?.details?.stderr || error?.message).slice(0, 300), using: null });
   };
+  return prepare;
 }
 
 /** One mount only: Docker 28 refuses the same image twice in one container. The

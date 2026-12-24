@@ -45,10 +45,14 @@ export async function readCatalog(directory) {
   return catalog;
 }
 
+/** A release is filed under its base's registry digest; the base's image ID finds it as well. */
+const filedUnder = (catalog, digest) => catalog.current[digest] ? digest
+  : catalog.releases.filter((r) => r.baseIds?.includes(digest)).map((r) => baseDigest(r.base)).findLast((base) => catalog.current[base]);
+
 /** Active release for the first of `digests` that has one; the catalog's own base when none is asked for. */
 export function activeRelease(catalog, digests = null) {
   const wanted = digests ?? [catalog.base];
-  const id = wanted.map((digest) => catalog.current[digest]).find(Boolean);
+  const id = wanted.map((digest) => catalog.current[filedUnder(catalog, digest)]).find(Boolean);
   return catalog.releases.find((r) => r.id === id) ?? null;
 }
 
@@ -83,8 +87,9 @@ function validateTarget({ repository, base, platform }) {
 async function release(directory, catalog, { repository, base, platform, packages }, publish) {
   const id = `${Date.now()}-${randomUUID().slice(0, 8)}`;
   // Publish first. A failed build/push must leave the active digest untouched.
-  const digest = await publish({ id, repository, base, platform, packages });
-  const next = { id, image: pinnedImage(repository, digest), repository, base, platform, packages, createdAt: new Date().toISOString() };
+  const baseIds = (await publish.baseIds?.({ base, platform })) ?? [];
+  const digest = await publish({ id, repository, base, baseIds, platform, packages });
+  const next = { id, image: pinnedImage(repository, digest), repository, base, baseIds, platform, packages, createdAt: new Date().toISOString() };
   await writeCatalog(directory, { base: catalog.base ?? baseDigest(base), current: { ...catalog.current, [baseDigest(base)]: id }, releases: [...catalog.releases, next] });
   return next;
 }
