@@ -18,9 +18,13 @@
 import { log } from "../shared/log.mjs";
 import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 
-import { appendCaptureLog, readManifest, writeManifest } from "./manifest.mjs";
+import { appendCaptureLog, readManifestForUpdate, writeManifest } from "./manifest.mjs";
+import {
+  applyChanges, readBaseline, readPythonState, withoutImagePackages, writeBaseline
+} from "./user-packages.mjs";
 
-const QUERY_TIMEOUT_MS = 15_000;
+// Nobody waits for these, and on a busy host (20 sandboxes at once) `pip list` took 18 s.
+const QUERY_TIMEOUT_MS = 60_000;
 
 /**
  * Run a one-shot command and collect its stdout. Returns
@@ -173,37 +177,52 @@ async function readRuntimeVersions({ backend, sandboxId }) {
  * try/catch so a hiccup in any one query doesn't poison the others —
  * we keep whatever sections succeeded and roll back the failed ones
  * to their prior manifest values.
+ *
+ * `inTurn(update)` runs the read-change-write part when no other sandbox of the same
+ * workspace is in it. Resolves to false when the install could not be recorded.
  */
-export async function syncManifest({ backend, sandboxId, trigger }) {
+export async function syncManifest({ backend, sandboxId, trigger, inTurn = (update) => update() }) {
   const startedAt = Date.now();
-  let prior;
-  try {
-    prior = await readManifest({ backend, sandboxId });
-  } catch (err) {
-    log("warn", "env_capture.sync_aborted_read", {
-      sandboxId,
-      message: err?.message || String(err)
-    });
-    return;
-  }
-  const next = { ...prior };
+  const run = (command) => quickExec({ backend, sandboxId, command });
 
   // Run all probes in parallel — each one is a separate exec inside the
   // sandbox, no shared state between them.
-  const [versions, pyPackages, nodePackages] = await Promise.all([
+  const [versions, python, nodePackages, baseline] = await Promise.all([
     readRuntimeVersions({ backend, sandboxId }).catch(() => null),
-    readPythonPackages({ backend, sandboxId }).catch(() => null),
-    readNodePackages({ backend, sandboxId }).catch(() => null)
+    readPythonState({ run, listAll: () => readPythonPackages({ backend, sandboxId }) }).catch(() => null),
+    readNodePackages({ backend, sandboxId }).catch(() => null),
+    readBaseline(run)
   ]);
+
+  if (!python && trigger?.ecosystem === "python") {
+    log("warn", "env_capture.python_unreadable", { sandboxId });
+    return false;
+  }
+  return inTurn(() => updateManifest({ backend, sandboxId, trigger, startedAt, run, versions, python, nodePackages, baseline }));
+}
+
+async function updateManifest({ backend, sandboxId, trigger, startedAt, run, versions, python, nodePackages, baseline }) {
+  // Read last, right before the write: other sandboxes of this workspace share the file.
+  const prior = await readManifestForUpdate({ run });
+  if (!prior) {
+    log("warn", "env_capture.sync_aborted_read", { sandboxId });
+    return false;
+  }
+  const next = { ...prior };
 
   if (versions) {
     next.runtime = { ...next.runtime, ...versions };
   }
   let pythonChanged = false;
   let nodeChanged = false;
-  if (Array.isArray(pyPackages)) {
-    pythonChanged = !packageListsEqual(prior.python.packages, pyPackages);
-    next.python = { packages: pyPackages };
+  if (python) {
+    const saved = prior.version === 1 && python.scoped
+      ? withoutImagePackages(prior.python.packages, python.image)
+      : prior.python.packages;
+    const packages = applyChanges(saved, baseline, python.packages);
+    pythonChanged = !packageListsEqual(prior.python.packages, packages);
+    next.python = { packages };
+    next.version = python.scoped ? 2 : 1;
   }
   if (Array.isArray(nodePackages)) {
     nodeChanged = !packageListsEqual(prior.node.packages, nodePackages);
@@ -211,13 +230,14 @@ export async function syncManifest({ backend, sandboxId, trigger }) {
   }
 
   try {
-    await writeManifest({ backend, sandboxId, manifest: next });
+    await writeManifest({ backend, sandboxId, manifest: next, run });
+    if (python) await writeBaseline(run, python.packages);
   } catch (err) {
     log("warn", "env_capture.sync_write_failed", {
       sandboxId,
       message: err?.message || String(err)
     });
-    return;
+    return false;
   }
 
   await appendCaptureLog({
@@ -242,6 +262,7 @@ export async function syncManifest({ backend, sandboxId, trigger }) {
     nodeCount: next.node.packages.length,
     durationMs: Date.now() - startedAt
   });
+  return true;
 }
 
 function packageListsEqual(a, b) {
@@ -255,3 +276,5 @@ function packageListsEqual(a, b) {
   }
   return true;
 }
+
+export { readPythonPackages };
