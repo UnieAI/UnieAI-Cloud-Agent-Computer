@@ -5,14 +5,16 @@
  *
  * Flow:
  *   1. Read `/workspace/.unieai/env.json` (the Phase 1 manifest).
- *   2. Compute a hash of the package lists. If it matches the hash
- *      stored at `/workspace/.unieai/.restored-hash`, the previous
- *      restore covered this exact manifest — short-circuit.
+ *   2. Python lives in the container, so it is installed in EVERY new one.
+ *      Node lives in /workspace/node_modules, which outlives the container:
+ *      it is skipped when the hash stored at
+ *      `/workspace/.unieai/.restored-hash` still matches.
+ *      A version-1 manifest is first reduced to the user's own packages.
  *   3. Batch install: `pip install pkg1==v1 pkg2==v2 ...` (one call,
  *      not per-package — pip handles deps internally and a single call
  *      is dramatically faster than N). Same for npm.
- *   4. Write `.unieai/.restored-hash` on success; append a structured
- *      entry to `.unieai/restore.log`.
+ *   4. Record what this container now holds (user-packages.mjs) and, for
+ *      Node, the hash; append an entry to `.unieai/restore.log`.
  *
  * Non-blocking by design: callers (pool/manager.allocateSandbox) start
  * the promise and stash it on the entry. The first downstream exec
@@ -33,13 +35,26 @@ import { log } from "../shared/log.mjs";
 import { chunkDecoder } from "../exec/utf8-chunks.mjs";
 import { parseWebAccess, webAccessEnabled } from "../shared/web-access.mjs";
 
-import { readManifest, MANIFEST_PATH } from "./manifest.mjs";
+import { MANIFEST_PATH, MANIFEST_V1_COPY_PATH, readManifest, writeManifest } from "./manifest.mjs";
+import { readPythonPackages } from "./sync.mjs";
+import { readPythonState, withoutImagePackages, writeBaseline } from "./user-packages.mjs";
 
 const RESTORE_HASH_PATH = "/workspace/.unieai/.restored-hash";
 const RESTORE_LOG_PATH = "/workspace/.unieai/restore.log";
-const PIP_TIMEOUT_MS = 5 * 60_000;   // 5 min — big envs like ML stacks
+// 5 min — big envs like ML stacks. For the whole Python restore, retries included:
+// the user's first command waits for it, now in every new sandbox.
+const PIP_TIMEOUT_MS = 5 * 60_000;
 const NPM_TIMEOUT_MS = 5 * 60_000;
+// A package site that drops our packets: left alone, pip and npm try each address again
+// and again for minutes. How long it has been quiet says nothing (on a busy host they
+// need that long just to start), so from here on look at the connections themselves.
+const UNREACHABLE_MS = 25_000;
+// Succeeds when connections are waiting for an answer (02) and none has got one (01).
+const UNANSWERED = `awk 'FNR>1{n[$4]++} END{exit !(n["02"] && !n["01"])}' /proc/net/tcp /proc/net/tcp6`;
 const PROBE_TIMEOUT_MS = 10_000;
+// Members of a project share the manifest, and each of them can edit it. A row is a
+// package, never an option (`--index-url=...`) or an address for everybody else's pip.
+const PACKAGE_NAME = /^(?:@[A-Za-z0-9._~-]+\/)?[A-Za-z0-9][A-Za-z0-9._~-]*$/;
 // 內網保證：沒有外網時（AGENT_CODE_WEB_ACCESS=false，AI 的上網工具被關閉），連網安裝會一路等到 5 分鐘逾時、批次失敗後還逐一套件重試。
 // 這時改成只用本機快取（pip --no-index、npm --offline）、最多等 30 秒、失敗也不逐一重試；映像裡本來就有的釘版套件照樣算已安裝。
 // ENV_CAPTURE_OFFLINE（true／false）是內部覆寫（測試、除錯用），不放進客戶版 env.example。
@@ -55,7 +70,7 @@ const isOffline = () => {
  * skipped, or failed) — never rejects. Callers can `await` it from
  * the first exec, or fire-and-forget if they don't care.
  *
- * The opts.force flag bypasses the hash short-circuit — useful for
+ * The opts.force flag bypasses Node's hash short-circuit — useful for
  * "Restore environment" buttons in the UI (Phase 4), or for tests.
  */
 export async function restoreFromManifest({ backend, sandboxId, force = false }) {
@@ -71,19 +86,25 @@ export async function restoreFromManifest({ backend, sandboxId, force = false })
     return { status: "skipped", reason: "no_manifest" };
   }
 
-  const pyPkgs = Array.isArray(manifest.python?.packages) ? manifest.python.packages : [];
+  let pyPkgs = Array.isArray(manifest.python?.packages) ? manifest.python.packages : [];
   const nodePkgs = Array.isArray(manifest.node?.packages) ? manifest.node.packages : [];
   if (pyPkgs.length === 0 && nodePkgs.length === 0) {
     return { status: "skipped", reason: "empty_manifest" };
   }
 
-  const hash = manifestHash(manifest);
-  if (!force) {
-    const prior = await readPriorHash({ backend, sandboxId });
-    if (prior === hash) {
-      log("info", "env_restore.hash_hit", { sandboxId, hash });
-      return { status: "skipped", reason: "hash_match" };
-    }
+  const run = (command) => quickExec({ backend, sandboxId, command, timeoutMs: PROBE_TIMEOUT_MS });
+  let imagePkgs = [];
+  if (manifest.version === 1 && pyPkgs.length > 0) {
+    const own = await ownPackagesOfV1({ backend, sandboxId, manifest, run });
+    pyPkgs = own.packages;
+    imagePkgs = own.image;
+  }
+
+  const hash = manifestHash({ node: manifest.node });
+  const nodeDone = nodePkgs.length === 0
+    || (!force && (await readPriorHash({ backend, sandboxId })) === hash);
+  if (nodeDone && pyPkgs.length === 0) {
+    return { status: "skipped", reason: nodePkgs.length ? "hash_match" : "no_user_packages" };
   }
 
   const summary = {
@@ -101,25 +122,53 @@ export async function restoreFromManifest({ backend, sandboxId, force = false })
     const result = await restorePython({ backend, sandboxId, packages: pyPkgs });
     summary.pythonInstalled = result.installed;
     summary.pythonFailed = result.failed;
+    // Only what really went in: a package that failed is then neither "removed by
+    // the user" nor "new" at the next capture, so its row stays for the next sandbox.
+    await writeBaseline(run, [...imagePkgs, ...result.restored]);
   }
-  if (nodePkgs.length > 0) {
+  if (!nodeDone) {
     const result = await restoreNode({ backend, sandboxId, packages: nodePkgs });
     summary.nodeInstalled = result.installed;
     summary.nodeFailed = result.failed;
   }
   summary.durationMs = Date.now() - startedAt;
 
-  // Only stamp the hash when nothing failed — partial restore should
+  // Only stamp Node's hash when nothing failed — partial restore should
   // re-attempt next time. Users who re-run with the same broken package
   // pay the cost again, which is correct: skipping silently would hide
   // the failure forever.
-  if (summary.pythonFailed === 0 && summary.nodeFailed === 0) {
+  if (!nodeDone && summary.nodeFailed === 0) {
     await writeHash({ backend, sandboxId, hash });
   }
   await appendRestoreLog({ backend, sandboxId, summary });
 
   log("info", "env_restore.completed", summary);
   return { status: "ok", summary };
+}
+
+/**
+ * The user's own part of a version-1 list, seen from a container nobody has used yet:
+ * whatever is installed now came with the image. Converts the file, so later image
+ * upgrades are no longer ambiguous.
+ */
+async function ownPackagesOfV1({ backend, sandboxId, manifest, run }) {
+  const saved = manifest.python.packages;
+  const state = await readPythonState({
+    run, listAll: () => readPythonPackages({ backend, sandboxId })
+  }).catch(() => null);
+  if (!state) {
+    log("warn", "env_restore.v1_unreadable_image", { sandboxId });
+    return { packages: [], image: [] }; // guessing would download the image's packages again
+  }
+  const packages = withoutImagePackages(saved, state.image);
+  if (!state.scoped) return { packages, image: state.packages };
+  const copied = await run(`test -e ${MANIFEST_V1_COPY_PATH} || cp ${MANIFEST_PATH} ${MANIFEST_V1_COPY_PATH}`);
+  if (copied.ok) {
+    await writeManifest({ backend, sandboxId, run, manifest: { ...manifest, version: 2, python: { packages } } })
+      .catch(() => {}); // logged there; the next sandbox converts it instead
+  }
+  log("info", "env_restore.v1_converted", { sandboxId, before: saved.length, after: packages.length });
+  return { packages, image: [] };
 }
 
 async function restorePython({ backend, sandboxId, packages }) {
@@ -133,67 +182,80 @@ async function restorePython({ backend, sandboxId, packages }) {
   });
   if (!probe.ok || !probe.stdout.trim()) {
     log("info", "env_restore.no_python_toolchain", { sandboxId });
-    return { installed: 0, failed: packages.length };
+    return { installed: 0, failed: packages.length, restored: [] };
   }
 
-  // Build the spec list. Packages with a known version pin → `name==version`,
-  // unpinned → bare `name` (pip picks latest matching). Skip rows with
-  // empty/weird names defensively.
-  const specs = packages
-    .filter((p) => p && typeof p.name === "string" && p.name.trim())
-    .map((p) =>
-      typeof p.version === "string" && p.version.trim()
-        ? `${p.name}==${p.version}`
-        : p.name
-    );
-  if (specs.length === 0) return { installed: 0, failed: 0 };
+  // Packages with a known version pin → `name==version`, unpinned → bare
+  // `name` (pip picks latest matching). Skip empty names defensively.
+  let wanted = packages
+    .filter((p) => p && PACKAGE_NAME.test(p.name))
+    .map((p) => ({
+      pkg: p,
+      spec: typeof p.version === "string" && p.version.trim() ? `${p.name}==${p.version}` : p.name
+    }));
+  const total = wanted.length;
+  const done = (restored) => ({ installed: restored.length, failed: total - restored.length, restored });
+  if (total === 0) return done([]);
 
-  // One pip-install call for everything. Shell-quote each spec — pkg
-  // names are restricted to [A-Za-z0-9._-] but versions can include
-  // `+`, `!`, etc. (PEP 440), and shells don't like those bare.
-  const quoted = specs.map(shellQuote).join(" ");
   const offline = isOffline();
-  const cmd = `pip install --disable-pip-version-check --no-input${offline ? " --no-index" : ""} ${quoted}`;
-  const result = await quickExec({
+  const startedAt = Date.now();
+  // Shell-quote each spec — versions can include `+`, `!`, etc. (PEP 440).
+  // PIP_BREAK_SYSTEM_PACKAGES: Debian's pip refuses even a per-user install
+  // without it (PEP 668); a pip that does not know it ignores it.
+  const install = (items, timeoutMs) => quickExec({
     backend,
     sandboxId,
-    command: cmd,
-    timeoutMs: offline ? OFFLINE_TIMEOUT_MS : PIP_TIMEOUT_MS
+    network: !offline,
+    command: `PIP_BREAK_SYSTEM_PACKAGES=1 pip install --disable-pip-version-check --no-input --retries 3${offline ? " --no-index" : ""} ${items.map((w) => shellQuote(w.spec)).join(" ")}`,
+    timeoutMs
   });
-  if (result.ok) {
-    return { installed: specs.length, failed: 0 };
+  const remaining = () => PIP_TIMEOUT_MS - (Date.now() - startedAt);
+
+  // One pip call for everything. pip names the release it cannot find: drop
+  // that one and go again, so a single withdrawn package costs one retry, not
+  // one pip call per package in every new sandbox.
+  let result = await install(wanted, offline ? OFFLINE_TIMEOUT_MS : PIP_TIMEOUT_MS);
+  while (!result.ok && !offline && !unreachable(result) && remaining() > 0) {
+    const missing = /No matching distribution found for (\S+)/.exec(result.stderr)?.[1];
+    const rest = wanted.filter((w) => w.spec !== missing);
+    if (rest.length === wanted.length) break;
+    log("warn", "env_restore.python_pkg_failed", { sandboxId, spec: missing, code: result.code });
+    wanted = rest;
+    if (wanted.length === 0) return done([]);
+    result = await install(wanted, remaining());
   }
-  if (offline) {
-    log("warn", "env_restore.python_offline_failed", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
-    return { installed: 0, failed: specs.length };
+  if (result.ok) return done(wanted.map((w) => w.pkg));
+  if (offline || unreachable(result)) {
+    // One package at a time would only wait as many times. The rows stay for the next sandbox.
+    log("warn", offline ? "env_restore.python_offline_failed" : "env_restore.python_unreachable", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
+    return done([]);
   }
-  // Batch failed — fall back to per-package so one bad spec doesn't
-  // kill the whole restore. This is slow (N round trips) but only
-  // happens on the batch-failure path, and any individual failure now
-  // lands in the log with its own row.
+  // Fall back to per-package so one bad spec doesn't kill the whole restore.
   log("warn", "env_restore.python_batch_failed_falling_back", {
     sandboxId,
     code: result.code,
     stderrTail: result.stderr.slice(-500)
   });
-  let installed = 0;
-  let failed = 0;
-  for (const spec of specs) {
-    const one = await quickExec({
-      backend,
-      sandboxId,
-      command: `pip install --disable-pip-version-check --no-input ${shellQuote(spec)}`,
-      timeoutMs: PIP_TIMEOUT_MS
-    });
-    if (one.ok) installed += 1;
+  const restored = [];
+  for (const w of wanted) {
+    if (remaining() <= 0) {
+      log("warn", "env_restore.python_out_of_time", { sandboxId, restored: restored.length, total });
+      break;
+    }
+    const one = await install([w], remaining());
+    if (one.ok) restored.push(w.pkg);
     else {
-      failed += 1;
       log("warn", "env_restore.python_pkg_failed", {
-        sandboxId, spec, code: one.code, stderrTail: one.stderr.slice(-200)
+        sandboxId, spec: w.spec, code: one.code, stderrTail: one.stderr.slice(-200)
       });
     }
   }
-  return { installed, failed };
+  return done(restored);
+}
+
+/** The package site could not be reached at all (pip says "no matching distribution" then, too). */
+function unreachable(result) {
+  return result.unanswered || /Retry\(total=0\b[^\n]*connection broken|\b(?:ENOTFOUND|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENETUNREACH)\b|network timeout at/.test(result.stderr);
 }
 
 async function restoreNode({ backend, sandboxId, packages }) {
@@ -225,7 +287,7 @@ async function restoreNode({ backend, sandboxId, packages }) {
   });
 
   const specs = packages
-    .filter((p) => p && typeof p.name === "string" && p.name.trim())
+    .filter((p) => p && PACKAGE_NAME.test(p.name))
     .map((p) =>
       typeof p.version === "string" && p.version.trim()
         ? `${p.name}@${p.version}`
@@ -235,18 +297,21 @@ async function restoreNode({ backend, sandboxId, packages }) {
 
   const quoted = specs.map(shellQuote).join(" ");
   const offline = isOffline();
-  const cmd = `cd /workspace && npm install --no-fund --no-audit${offline ? " --offline" : ""} ${quoted}`;
+  const startedAt = Date.now();
+  const remaining = () => NPM_TIMEOUT_MS - (Date.now() - startedAt);
+  const cmd = `cd /workspace && npm install --no-fund --no-audit --fetch-retry-maxtimeout=10000${offline ? " --offline" : ""} ${quoted}`;
   const result = await quickExec({
     backend,
     sandboxId,
+    network: !offline,
     command: cmd,
     timeoutMs: offline ? OFFLINE_TIMEOUT_MS : NPM_TIMEOUT_MS
   });
   if (result.ok) {
     return { installed: specs.length, failed: 0 };
   }
-  if (offline) {
-    log("warn", "env_restore.node_offline_failed", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
+  if (offline || unreachable(result)) {
+    log("warn", offline ? "env_restore.node_offline_failed" : "env_restore.node_unreachable", { sandboxId, code: result.code, stderrTail: result.stderr.slice(-300) });
     return { installed: 0, failed: specs.length };
   }
   // Same fallback pattern as python: per-package retry on batch fail.
@@ -258,11 +323,13 @@ async function restoreNode({ backend, sandboxId, packages }) {
   let installed = 0;
   let failed = 0;
   for (const spec of specs) {
+    if (remaining() <= 0) return { installed, failed: specs.length - installed };
     const one = await quickExec({
       backend,
       sandboxId,
-      command: `cd /workspace && npm install --no-fund --no-audit ${shellQuote(spec)}`,
-      timeoutMs: NPM_TIMEOUT_MS
+      network: true,
+      command: `cd /workspace && npm install --no-fund --no-audit --fetch-retry-maxtimeout=10000 ${shellQuote(spec)}`,
+      timeoutMs: remaining()
     });
     if (one.ok) installed += 1;
     else {
@@ -329,7 +396,7 @@ async function appendRestoreLog({ backend, sandboxId, summary }) {
   }
 }
 
-async function quickExec({ backend, sandboxId, command, timeoutMs }) {
+async function quickExec({ backend, sandboxId, command, timeoutMs, network = false }) {
   let handle;
   try {
     handle = await backend.execProcess(sandboxId, { kind: "bash", command, timeoutMs });
@@ -341,7 +408,23 @@ async function quickExec({ backend, sandboxId, command, timeoutMs }) {
   // One stream each, not one decode per chunk (exec/utf8-chunks.mjs).
   const outText = chunkDecoder();
   const errText = chunkDecoder();
-  return await new Promise((resolve) => {
+  let unanswered = false;
+  let seen = 0;
+  const look = async () => {
+    // Twice in a row: a connection that is just being made looks the same for a moment.
+    seen = (await quickExec({ backend, sandboxId, command: UNANSWERED, timeoutMs: PROBE_TIMEOUT_MS })).ok ? seen + 1 : 0;
+    if (!watch) return;
+    if (seen < 2) { watch = setTimeout(look, 3_000); return; }
+    unanswered = true;
+    handle.cancel?.();
+  };
+  let watch = network && setTimeout(look, UNREACHABLE_MS);
+  return await new Promise((settle) => {
+    const resolve = (result) => {
+      clearTimeout(watch);
+      watch = null;
+      settle({ ...result, ok: result.ok && !unanswered, unanswered });
+    };
     handle.on("stdout", (chunk) => {
       stdout += outText.write(chunk);
     });

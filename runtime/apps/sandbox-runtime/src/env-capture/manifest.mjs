@@ -7,9 +7,13 @@
  * Phase 4 (the UI tab) can transcode to YAML for human editing if
  * telemetry shows raw-edit usage.
  *
+ * Version 2: python.packages holds only what the user installed. Version 1 files
+ * (and images where the two cannot be told apart, see user-packages.mjs) also list
+ * the packages the image ships; restore.mjs converts them.
+ *
  * Shape:
  *   {
- *     "version": 1,
+ *     "version": 2,
  *     "updatedAt": "2026-05-22T10:15:00Z",
  *     "runtime": { "python": "3.12.4", "node": "20.11.0" },
  *     "python": {
@@ -32,11 +36,15 @@
  * capture, a corrupt manifest must never break the user's session.
  */
 
+import { randomUUID } from "node:crypto";
+
 import { log } from "../shared/log.mjs";
 
 export const MANIFEST_PATH = "/workspace/.unieai/env.json";
 export const CAPTURE_LOG_PATH = "/workspace/.unieai/capture.log";
-export const MANIFEST_VERSION = 1;
+export const MANIFEST_VERSION = 2;
+/** The version-1 file, kept once when it is converted. */
+export const MANIFEST_V1_COPY_PATH = "/workspace/.unieai/env.v1.json";
 
 export function emptyManifest() {
   return {
@@ -72,20 +80,37 @@ export async function readManifest({ backend, sandboxId }) {
 }
 
 /**
- * Persist the manifest. Writes the parent dir lazily — envd's writeFile
- * creates intermediate dirs on most backends but the stub doesn't, so we
- * always mkdir first via a no-op write that the backend will treat as
- * "create file under .unieai/".
+ * readManifest for a caller that is about to write the result back: a read that
+ * failed must not look like "no manifest", or the write would drop every saved row.
+ * Returns null when the file could not be read.
  */
-export async function writeManifest({ backend, sandboxId, manifest }) {
+export async function readManifestForUpdate({ run }) {
+  const res = await run(`if [ -e ${MANIFEST_PATH} ]; then cat ${MANIFEST_PATH}; fi`);
+  if (!res.ok) return null;
+  if (!res.stdout.trim()) return emptyManifest();
+  try {
+    return normalizeManifest(JSON.parse(res.stdout));
+  } catch {
+    return emptyManifest(); // corrupt for good (writes are atomic): start over
+  }
+}
+
+/**
+ * Persist the manifest: written beside the target, then renamed, because another
+ * sandbox of the same user may be reading it. `run` executes a shell command.
+ */
+export async function writeManifest({ backend, sandboxId, manifest, run }) {
   const out = {
     ...manifest,
-    version: MANIFEST_VERSION,
+    version: manifest.version === 1 ? 1 : MANIFEST_VERSION,
     updatedAt: new Date().toISOString()
   };
   const text = JSON.stringify(out, null, 2) + "\n";
   try {
-    await backend.writeFile(sandboxId, MANIFEST_PATH, Buffer.from(text, "utf8"));
+    const tmp = `${MANIFEST_PATH}.${randomUUID()}.tmp`;
+    await backend.writeFile(sandboxId, tmp, Buffer.from(text, "utf8"));
+    const moved = await run(`mv -f ${tmp} ${MANIFEST_PATH}`);
+    if (!moved.ok) throw new Error(`rename failed: ${moved.stderr || moved.code}`);
   } catch (err) {
     log("warn", "env_capture.manifest_write_failed", {
       sandboxId,
@@ -141,6 +166,7 @@ function normalizeManifest(raw) {
   const base = emptyManifest();
   if (!raw || typeof raw !== "object") return base;
   const out = base;
+  if (raw.version !== MANIFEST_VERSION) out.version = 1;
   if (typeof raw.updatedAt === "string") out.updatedAt = raw.updatedAt;
   if (raw.runtime && typeof raw.runtime === "object") {
     if (typeof raw.runtime.python === "string") out.runtime.python = raw.runtime.python;

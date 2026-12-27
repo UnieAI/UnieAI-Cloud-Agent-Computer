@@ -43,6 +43,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile as execFileCb, execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 import {
@@ -98,6 +101,31 @@ test("A：KILL 與 TERM 是同一條規則，只是訊號不同", () => {
   const kill = containerKillArgs("c", "exec-1", "KILL")[4];
   assert.match(kill, /kill -KILL -"\$P"/);
   assert.match(kill, /\|\|\s*kill -KILL "\$P"/);
+});
+
+test("A：被取消或逾時的指令不能回報成功（Docker CLI 29 收到 SIGTERM 會以 0 結束）", async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), "docker-stub-"));
+  const path = process.env.PATH;
+  t.after(async () => { process.env.PATH = path; await rm(bin, { recursive: true, force: true }); });
+  await writeFile(join(bin, "docker"), `#!/bin/sh
+case "$*" in *"kill -"*|*finishes*) exit 0;; esac
+trap 'exit 0' TERM
+sleep 5 >/dev/null 2>&1 & wait
+`, { mode: 0o755 });
+  const hostMount = { async acquire() { return { mountPath: "/mnt/w", release() {} }; } };
+  const client = createDockerClient({ dockerRunner: async () => "container-id", workspaceMountMode: "host", hostMount });
+  const { sandboxId } = await client.createSandbox({ workspaceMountPath: "/mnt/agent-fs/users/t/workspace" });
+  process.env.PATH = `${bin}:${path}`;
+  const run = async (command, { timeoutMs, cancel } = {}) => {
+    const handle = await client.execProcess(sandboxId, { command, timeoutMs });
+    const ended = new Promise((resolve) => { handle.on("exit", resolve); });
+    handle.drainBufferedEvents();
+    if (cancel) setTimeout(() => handle.cancel(), 300);
+    const { code, signal } = await ended;
+    return { code, signal };
+  };
+  const stopped = { code: null, signal: "SIGTERM" };
+  assert.deepEqual(await Promise.all([run("waits", { timeoutMs: 300 }), run("waits", { cancel: true }), run("finishes")]), [stopped, stopped, { code: 0, signal: null }]);
 });
 
 /* ── B 腿：需要真的 docker ────────────────────────────────────────────── */
