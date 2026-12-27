@@ -131,6 +131,10 @@ sequenceDiagram
 Workspaces outlive sandboxes: releasing a sandbox removes the container, not the
 files. The next sandbox for the same user mounts the same prefix.
 
+## Shared library images
+
+Optional: centrally publish Python and CommonJS packages and mount an immutable library image across sandboxes. See [Shared library service](docs/shared-library-store.md).
+
 ## Configuration
 
 Everything is an environment variable; `deploy/compose/.env.example` documents

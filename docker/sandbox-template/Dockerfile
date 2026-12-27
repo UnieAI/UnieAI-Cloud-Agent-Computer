@@ -31,6 +31,12 @@ RUN groupmod -n user -g 2468 node \
     && usermod -l user -u 2468 -g 2468 -d /home/user -m node \
     && [ "$(id -u user):$(id -g user)" = "2468:2468" ]
 
+# Optional shared library (docs/shared-library-store.md): inert until the runtime mounts one.
+ENV NODE_PATH=/opt/cac-library/node/node_modules \
+    PATH=$PATH:/opt/cac-library/python/bin:/opt/cac-library/node/node_modules/.bin
+COPY docker/sandbox-template/library-hook.sh /tmp/library-hook.sh
+RUN sh /tmp/library-hook.sh && rm /tmp/library-hook.sh
+
 USER user
 WORKDIR /workspace
 CMD ["sleep", "infinity"]
