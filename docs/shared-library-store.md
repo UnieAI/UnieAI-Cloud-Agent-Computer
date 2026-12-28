@@ -41,6 +41,22 @@ node scripts/library.mjs list
 node scripts/library.mjs rollback <release-id>
 ```
 
+### Trying a release before production
+
+`add` makes the new release active at once in the catalog it is run on. Keep two catalog directories on the same repository: a test environment serves one, production the other.
+
+```sh
+# 1. publish to the test catalog only
+CAC_LIBRARY_STATE=/var/lib/cac/library-catalog-test node scripts/library.mjs add python duckdb==2.0.1
+# 2. try it in the test environment, with several people at the same time
+# 3. activate exactly the image that was tried (no rebuild)
+CAC_LIBRARY_STATE=/var/lib/cac/library-catalog node scripts/library.mjs promote /var/lib/cac/library-catalog-test
+```
+
+`promote` takes the active release of the test catalog, or the release ID given after the directory. Releases are built for one sandbox image: if production runs another image than the test environment, `rebase` the test catalog to that image, try it there and promote that release. Do not let one Docker host serve both catalogs: with the registry down, a sandbox may start with any suitable release of the repository that is on its host.
+
+To try a package just for yourself, `pip install` it in your own sandbox; nothing needs to be published.
+
 ### Changing the sandbox image
 
 Publish the current package set for the new image **before** deploying it:
