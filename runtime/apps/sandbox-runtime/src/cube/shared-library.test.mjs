@@ -19,7 +19,8 @@ function host({ images = [], library = lib, pull = async () => {}, mount = async
   const runner = async (args) => {
     calls.push(args);
     if (args[0] === "pull") { await pull(); present.add(args[1]); return ""; }
-    if (args[0] === "run") return mount();
+    if (args[0] === "run") return mount(args);
+    if (args[1] === "ls") return !args.includes("--all") ? "" : [...present].join("\n");
     if (args.at(-1) === baseImage) return JSON.stringify(base);
     if (!present.has(args.at(-1))) throw new Error("No such image");
     return JSON.stringify(library);
@@ -244,4 +245,21 @@ test("while a new release is being pulled, only the first sandbox waits, and bri
   finish();
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(await prepare(baseImage), nextRef);
+});
+
+test("restarted while the registry is down: the release already on the host is used at once", async () => {
+  const catalog = async () => Response.json({ image: nextRef });
+  const hang = () => new Promise(() => {});
+  const docker = host({ images: [ref], pull: hang });
+  const prepare = createLibraryPreparer(docker.runner, () => "missing", { env, fetcher: catalog, waitMs: 5_000, refreshMs: 10 });
+  const started = Date.now();
+  assert.deepEqual(await Promise.all([prepare(baseImage), prepare(baseImage)]), [ref, ref]);
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(docker.count("run"), 1);
+
+  // A release for another sandbox image, or one that no longer mounts, is not picked up.
+  const other = { ...lib, Config: { Labels: { "unieai.library.base": "registry.example.com/x@sha256:" + "e".repeat(64) } } };
+  for (const broken of [host({ images: [ref], library: other, pull: hang }), host({ images: [ref], pull: hang, mount: async () => { throw new Error("damaged"); } })]) {
+    assert.equal(await createLibraryPreparer(broken.runner, () => "missing", { env, fetcher: catalog, waitMs: 30 })(baseImage), null);
+  }
 });

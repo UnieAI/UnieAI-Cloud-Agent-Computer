@@ -71,6 +71,7 @@ export function validateLibraryCompatibility(library, base) {
 export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.env, fetcher = fetch, waitMs = 20_000, refreshMs = 3_000, retryMs = 30_000 } = {}) {
   const ready = new Map(); // sandbox image ID → release that mounted successfully on it
   const loading = new Map();
+  const adopted = new Map(); // sandbox image ID → search for a release a previous process left on this host
   let retryAt = 0;
   const inspect = async (ref) => JSON.parse(await dockerRunner(["image", "inspect", "--format", "{{json .}}", ref], { timeoutMs: 10000 }));
 
@@ -88,6 +89,12 @@ export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.
       }
     }
     if (ready.get(base.Id) === ref) return ref;
+    await prove(ref, library, base);
+    ready.set(base.Id, ref);
+    return ref;
+  }
+
+  async function prove(ref, library, base) {
     validateLibraryCompatibility(library, base);
     try {
       // Docker before 28 has no image mounts; find out here, not in the user's sandbox.
@@ -100,8 +107,22 @@ export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.
       // `waitMs` bounds what a user waits, so a slow host is not mistaken for an old one.
       throw new SandboxError("library_mount_failed", `This Docker host did not mount the shared library (Docker 28 or newer is required): ${String(error?.details?.stderr || error?.message).slice(0, 300)}`, 503);
     }
-    ready.set(base.Id, ref);
-    return ref;
+  }
+
+  /** After a restart nothing is proven yet, but the host may well have a release. Without
+   * this, a registry outage at that moment costs everyone the wait and the library. */
+  async function adopt(base) {
+    const repository = env.SANDBOX_LIBRARY_REPOSITORY?.trim();
+    if (!repository) return;
+    // --all: current docker CLIs hide images that were pulled by digest and carry no tag.
+    const listed = await dockerRunner(["image", "ls", "--all", "--digests", "--format", "{{.Repository}}@{{.Digest}}", repository], { timeoutMs: 10000 });
+    for (const ref of [...new Set(listed.split("\n").map((line) => line.trim()))].filter((line) => PINNED.test(line)).slice(0, 5)) { // newest first
+      try {
+        await prove(ref, await inspect(ref), base);
+        if (!ready.has(base.Id)) ready.set(base.Id, ref);
+        return;
+      } catch { /* another base, or damaged: try the next one */ }
+    }
   }
 
   async function current(base) {
@@ -116,12 +137,19 @@ export function createLibraryPreparer(dockerRunner, pullPolicy, { env = process.
     if (!env.SANDBOX_LIBRARY_IMAGE?.trim() && !env.SANDBOX_LIBRARY_CATALOG_URL?.trim()) return null;
     const base = await inspect(baseImage).catch(() => null);
     if (!base) return null; // not on this host yet: docker run fetches it, the next sandbox gets the library
+    const deadline = Date.now() + waitMs;
+    if (!ready.has(base.Id)) {
+      if (!adopted.has(base.Id)) adopted.set(base.Id, adopt(base).catch(() => {}));
+      let timer;
+      await Promise.race([adopted.get(base.Id), new Promise((resolve) => { timer = setTimeout(resolve, waitMs); })]);
+      clearTimeout(timer);
+    }
     if (Date.now() >= retryAt) {
       let timer;
       const work = current(base);
       try {
         const late = new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new SandboxError("library_not_ready", "Shared library is still being prepared", 503)), ready.has(base.Id) ? Math.min(refreshMs, waitMs) : waitMs);
+          timer = setTimeout(() => reject(new SandboxError("library_not_ready", "Shared library is still being prepared", 503)), Math.max(0, ready.has(base.Id) ? Math.min(refreshMs, waitMs) : deadline - Date.now()));
         });
         return await Promise.race([work, late]);
       } catch (error) {

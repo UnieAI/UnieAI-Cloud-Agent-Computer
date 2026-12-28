@@ -111,12 +111,23 @@ test("env var prefix — strip and detect", () => {
   });
 });
 
-test("compound command — second clause is install (&&)", () => {
-  // The first clause (`cd /workspace`) is not an install — but
-  // detectInstall by design only inspects the FIRST clause, so this
-  // returns null. Documenting current behavior; if telemetry shows
-  // significant `cd && install` traffic we'd extend the parser.
-  assert.equal(detectInstall("cd /workspace && pip install foo"), null);
+test("compound command — the install may be in any clause", () => {
+  const pip = { ecosystem: "python", tool: "pip", verb: "install" };
+  for (const command of [
+    "cd /workspace && pip install foo",
+    "cd /workspace; pip install foo 2>&1 | tail -3",
+    "echo start\npip install foo\npython3 main.py",
+    "(cd /workspace && pip install foo)",
+    "python3 -c 'import foo' || pip install foo",
+    "pip --version && pip install foo",
+    'echo "a && b" && pip install foo'
+  ]) assert.deepEqual(detectInstall(command), pip, command);
+  assert.deepEqual(detectInstall("cd app && npm install axios"), { ecosystem: "node", tool: "npm", verb: "install" });
+});
+
+test("compound command — an install that is only text does not count", () => {
+  assert.equal(detectInstall('echo "run: cd x && pip install foo"'), null);
+  assert.equal(detectInstall("cd /workspace && pip list | grep foo"), null);
 });
 
 test("help flag — pip install --help", () => {

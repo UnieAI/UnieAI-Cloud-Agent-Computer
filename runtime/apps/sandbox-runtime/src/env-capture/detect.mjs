@@ -26,9 +26,9 @@
  *   · `pip download`, `pip wheel` (no env mutation)
  *   · `--help` / `--version` style sub-calls — filtered below
  *
- * We parse only the FIRST clause of a shell command (split on `;`, `&&`,
- * `||`, `|`). `cd ~/proj && pip install foo` matches because the second
- * clause is the install. We also strip leading sudo / env-var prefixes
+ * We look at every clause of a shell command (split on `;`, `&`, `|` and
+ * newlines outside quotes), so `cd ~/proj && pip install foo` matches on
+ * its second clause. We also strip leading sudo / env-var prefixes
  * like `PIP_INDEX_URL=… pip install foo` so users who set per-call
  * mirrors still get captured.
  */
@@ -53,16 +53,17 @@ const JS_INSTALL_VERBS = new Set([
 
 const HELP_FLAGS = /^(--help|-h|--version|-V)$/;
 
-/**
- * Split a compound shell command into the first executable clause.
- * Naïve — does NOT respect quoted operators (`pip install "a && b"`
- * would split inside the string). Acceptable for Phase 1: the only
- * place this matters is when the user has a literal `&&` inside a
- * package version specifier, which doesn't exist.
- */
-function firstClause(line) {
-  const m = line.match(/^([^;&|]+)/);
-  return (m ? m[1] : line).trim();
+/** The clauses of a compound shell command. Operators inside quotes do not split. */
+function clauses(line) {
+  const out = [""];
+  let quote = null;
+  for (const ch of line) {
+    if (quote) { if (ch === quote) quote = null; }
+    else if (ch === '"' || ch === "'") quote = ch;
+    else if (/[;&|\n(){}]/.test(ch)) { out.push(""); continue; }
+    out[out.length - 1] += ch;
+  }
+  return out;
 }
 
 /**
@@ -186,10 +187,14 @@ function matchNodePM(tokens) {
  */
 export function detectInstall(rawCommand) {
   if (typeof rawCommand !== "string") return null;
-  const trimmed = rawCommand.trim();
-  if (!trimmed) return null;
+  for (const clause of clauses(rawCommand)) {
+    const found = detectClause(clause);
+    if (found) return found;
+  }
+  return null;
+}
 
-  const clause = firstClause(trimmed);
+function detectClause(clause) {
   const rawTokens = tokenize(clause);
   if (rawTokens.length === 0) return null;
 
