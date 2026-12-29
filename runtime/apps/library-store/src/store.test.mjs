@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { once } from "node:events";
 import { request } from "node:http";
 import { writeFileSync } from "node:fs";
-import { activeRelease, addPackages, parsePackage, readCatalog, rebase, rollback } from "./store.mjs";
+import { activeRelease, addPackages, parsePackage, promote, readCatalog, rebase, rollback } from "./store.mjs";
 import { baseIds, buildInputs, publishImage } from "./publish.mjs";
 import { createLibraryServer } from "./server.mjs";
 
@@ -177,4 +177,34 @@ test("a host that knows the sandbox image only by its ID gets the same release",
   assert.equal(activeRelease(await readCatalog(directory), [digest("6")]).id, next.id);
   assert.equal(activeRelease(await readCatalog(directory), [digest("7")]).id, one.id);
   assert.equal(activeRelease(await readCatalog(directory), [digest("5")]), null);
+});
+
+test("a release is tried in a test catalog and promoted unchanged; production is untouched until then", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "library-store-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const [trial, live] = [join(root, "test"), join(root, "live")];
+  const first = await addPackages(trial, { ...options, ecosystem: "python", specs: ["requests==2.32.0"] }, async () => digest("a"));
+  await promote(live, trial);
+  const second = await addPackages(trial, { ecosystem: "python", specs: ["requests==2.33.0"] }, async () => digest("c"));
+  assert.equal(activeRelease(await readCatalog(live)).image, first.image);
+  assert.equal((await promote(live, trial, second.id)).image, second.image);
+  assert.deepEqual(activeRelease(await readCatalog(live)), second);
+  await rollback(live, first.id);
+  assert.equal(activeRelease(await readCatalog(live)).id, first.id);
+  assert.equal(activeRelease(await readCatalog(trial)).id, second.id);
+  await promote(live, trial);
+  assert.equal((await readCatalog(live)).releases.length, 2);
+
+  // Releases for another sandbox image are promoted by ID and leave this one alone.
+  const next = "registry.example.com/cac/sandbox@sha256:" + "d".repeat(64);
+  await promote(live, trial, (await rebase(trial, { base: next }, async () => digest("e"))).id);
+  const catalog = await readCatalog(live);
+  assert.equal(activeRelease(catalog, [next.split("@")[1]]).image.split("@")[1], digest("e"));
+  assert.equal(activeRelease(catalog, [options.base.split("@")[1]]).id, second.id);
+
+  await assert.rejects(promote(live, trial, "nope"), /Unknown/);
+  await assert.rejects(promote(live, join(root, "empty")), /Unknown/);
+  const other = join(root, "other");
+  await addPackages(other, { ...options, repository: "registry.example.com/cac/else", ecosystem: "python", specs: ["idna==3.10"] }, async () => digest("f"));
+  await assert.rejects(promote(live, other), /same repository/);
 });

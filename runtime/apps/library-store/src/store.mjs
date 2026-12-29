@@ -140,3 +140,21 @@ export async function rollback(directory, id) {
     return target;
   });
 }
+
+/** Make a release that was tried from another catalog (a test one) active here. It is the
+ * same image, not a rebuild: a rebuild could resolve other transitive versions. */
+export async function promote(directory, source, id) {
+  const from = await readCatalog(source);
+  const tested = id ? from.releases.find((r) => r.id === id) : activeRelease(from);
+  if (!tested) throw new Error("Unknown library release in the source catalog");
+  return exclusive(directory, async (catalog) => {
+    const last = catalog.releases.at(-1);
+    if (last && (last.repository !== tested.repository || last.platform !== tested.platform)) {
+      throw new Error("Both catalogs must use the same repository and platform");
+    }
+    const base = baseDigest(tested.base);
+    const releases = catalog.releases.some((r) => r.id === tested.id) ? catalog.releases : [...catalog.releases, tested];
+    await writeCatalog(directory, { base: catalog.base ?? base, current: { ...catalog.current, [base]: tested.id }, releases });
+    return tested;
+  });
+}
